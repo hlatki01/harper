@@ -5,19 +5,13 @@ set -eo pipefail
 pnpm api-extractor run
 pnpm api-documenter markdown -i temp
 
+# The API reference is written here. The Docs workflow sends it to the website.
 html_dir="./html"
 if [[ -d "$html_dir" ]]; then
 	echo "Deleting old output from ${html_dir}"
 	rm -r "$html_dir" || true
 fi
 mkdir "$html_dir" || true
-
-harperjs_docs_dir="../web/static/docs/harperjs"
-if [[ -d "$harperjs_docs_dir" ]]; then
-	echo "Deleting old output from ${harperjs_docs_dir}"
-	rm -r "$harperjs_docs_dir" || true
-fi
-mkdir -p "$harperjs_docs_dir" || true
 
 echo "Rendering HTML..."
 if command -v parallel &> /dev/null; then
@@ -32,4 +26,3 @@ else
     node renderPage.js "${base#"harper.js."} - Harper" "API reference documentation for harper.js" "$file" "html/${base}.html"
 	done
 fi
-mv -f "$html_dir" "${harperjs_docs_dir}/ref"

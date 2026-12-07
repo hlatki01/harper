@@ -30,7 +30,7 @@ import {
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const REFERENCE_DIR = 'packages/web/static/docs/harperjs/ref';
+const REFERENCE_DIR = 'packages/harper.js/html';
 const MAX_FILE_BYTES = 1024 * 1024;
 const MAX_BATCH_BYTES = 400_000;
 const MAX_BATCH_FILES = 40;
