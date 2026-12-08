@@ -676,7 +676,7 @@ impl RenderState {
             && popup_window(screen_rects, &actionable_lint.rect) == Some(window)
         {
             let hint = if preview.from_llm {
-                "Tab to accept · Esc to cancel · local LLM"
+                "Tab to accept · Esc to cancel · LLM"
             } else {
                 "Tab to accept · Esc to cancel · Harper rules"
             };

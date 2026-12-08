@@ -29,6 +29,9 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         set_debounce_ms,
         get_llm_config,
         set_llm_config,
+        has_claude_api_key,
+        has_claude_cli,
+        set_claude_api_key,
         get_languages,
         set_languages,
         get_available_languages,
@@ -194,6 +197,28 @@ async fn set_llm_config(
         .map_err(|error| error.to_string())?;
 
     Ok(())
+}
+
+/// Whether a Claude API key is saved. The key itself never reaches the settings window.
+#[tauri::command]
+async fn has_claude_api_key() -> bool {
+    crate::secret::claude_api_key().is_some()
+}
+
+/// Whether the Claude Code CLI is installed where Harper looks for it.
+#[tauri::command]
+async fn has_claude_cli() -> bool {
+    crate::highlighter::claude_cli().is_some()
+}
+
+/// Saves the Claude API key once the API accepts it; an empty key forgets the saved one.
+#[tauri::command]
+async fn set_claude_api_key(key: String) -> Result<(), String> {
+    let key = key.trim();
+    if !key.is_empty() {
+        crate::highlighter::check_claude_api_key(key).await?;
+    }
+    crate::secret::set_claude_api_key(key)
 }
 
 #[tauri::command]

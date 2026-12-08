@@ -27,15 +27,31 @@ pub enum OnboardingState {
     Complete,
 }
 
-/// The optional local LLM (served by Ollama) that corrects a whole text at once.
+/// Where the LLM runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProvider {
+    /// An Ollama server at `url`, which should stay on this machine.
+    #[default]
+    Ollama,
+    /// The Claude API. Texts leave this machine; the API key is kept by [`crate::secret`].
+    Claude,
+    /// Claude through the Claude Code CLI installed on this machine, with its own login.
+    ClaudeCli,
+}
+
+/// The optional LLM that corrects a whole text at once.
 ///
-/// Off by default. When on, texts with lints are sent to `url`, which should stay on this machine.
+/// Off by default. When on, texts with lints are sent to the provider.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
     pub enabled: bool,
+    pub provider: LlmProvider,
     pub url: String,
     pub model: String,
+    /// The model asked when the provider is Claude, by API or by CLI.
+    pub claude_model: String,
     /// Optional style the corrected text should follow, e.g. "friendly and concise".
     pub instructions: String,
     /// The words of the user's dictionary, which the model must keep as written. The highlighter
@@ -51,8 +67,10 @@ impl Default for LlmConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: LlmProvider::default(),
             url: "http://127.0.0.1:11434".to_owned(),
             model: "gemma3:4b".to_owned(),
+            claude_model: "claude-haiku-5-5".to_owned(),
             instructions: String::new(),
             keep_words: Vec::new(),
             learn_style: false,

@@ -168,7 +168,22 @@ export class Client {
 		await invoke('set_debounce_ms', { debounceMs });
 	}
 
-	/** Settings for the optional local LLM that corrects a whole text at once. */
+	/** Whether a Claude API key is saved. The key itself is never sent to this window. */
+	static async hasClaudeApiKey(): Promise<boolean> {
+		return await invoke<boolean>('has_claude_api_key');
+	}
+
+	/** Whether the Claude Code CLI is installed where Harper looks for it. */
+	static async hasClaudeCli(): Promise<boolean> {
+		return await invoke<boolean>('has_claude_cli');
+	}
+
+	/** Saves the Claude API key once the API accepts it. An empty key forgets the saved one. */
+	static async setClaudeApiKey(key: string): Promise<void> {
+		await invoke('set_claude_api_key', { key });
+	}
+
+	/** Settings for the optional LLM that corrects a whole text at once. */
 	static async getLlmConfig(): Promise<LlmConfig> {
 		return await invoke<LlmConfig>('get_llm_config');
 	}
@@ -380,7 +395,11 @@ export type LlmConfig = {
 	enabled: boolean;
 	/** Keep texts the user wrote as examples of their voice for the "My tone" rewrite. */
 	learn_style: boolean;
+	/** Where the LLM runs: an Ollama server, the Claude API, or the Claude Code CLI. */
+	provider: 'ollama' | 'claude' | 'claude_cli';
 	url: string;
 	model: string;
+	/** The model asked when the provider is Claude, by API or by CLI. */
+	claude_model: string;
 	instructions: string;
 };

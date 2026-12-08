@@ -51,6 +51,7 @@ pub mod highlighter_service;
 pub mod lint_kind_color;
 mod os_broker;
 pub mod rect;
+mod secret;
 mod spelling;
 mod style;
 

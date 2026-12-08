@@ -70,6 +70,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "objc2-core-foundation",
 ] }
 accessibility-sys = "0.2.0"
+security-framework = "3"
 core-graphics = { version = "0.25.0", features = ["elcapitan"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
