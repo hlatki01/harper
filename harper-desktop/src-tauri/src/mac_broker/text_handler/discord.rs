@@ -1,4 +1,4 @@
-use super::super::accessibility_text::cf_type_to_string;
+use super::super::accessibility_text::{cf_type_to_string, changed_span};
 use super::{DefaultTextHandler, TextHandler, TextResult, TextTarget};
 use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
 use accessibility_sys::{
@@ -24,13 +24,71 @@ impl TextHandler for DiscordTextHandler {
         span: Span<char>,
         suggestion: &Suggestion,
     ) -> TextResult<()> {
-        apply_discord_edit(
-            target.pid,
-            &target.element,
-            snapshot,
-            span.start..span.end,
-            suggestion,
-        )
+        let edits = line_edits(snapshot, span.start..span.end, suggestion)
+            .ok_or("replacement adds or removes line breaks")?;
+        let mut current: Vec<char> = snapshot.chars().collect();
+        for (index, (range, edit)) in edits.into_iter().enumerate() {
+            let text: String = current.iter().collect();
+            if index > 0 {
+                wait_for_text(&target.element, &text)?;
+            }
+            apply_discord_edit(target.pid, &target.element, &text, range.clone(), &edit)?;
+            edit.apply(Span::new(range.start, range.end), &mut current);
+        }
+        Ok(())
+    }
+}
+
+/// Splits an edit so that no piece types a line break: Enter sends the message in chat apps.
+///
+/// A replacement that keeps the line breaks of the text it replaces becomes one edit per changed
+/// line, last line first, so each edit leaves the offsets of the ones after it untouched. `None`
+/// when the replacement adds or removes line breaks.
+fn line_edits(
+    snapshot: &str,
+    span: std::ops::Range<usize>,
+    suggestion: &Suggestion,
+) -> Option<Vec<(std::ops::Range<usize>, Suggestion)>> {
+    let new: String = match suggestion {
+        Suggestion::ReplaceWith(new) if new.contains(&'\n') => new.iter().collect(),
+        _ => return Some(vec![(span, suggestion.clone())]),
+    };
+    let old: String = snapshot
+        .chars()
+        .skip(span.start)
+        .take(span.end.saturating_sub(span.start))
+        .collect();
+    if old.matches('\n').count() != new.matches('\n').count() {
+        return None;
+    }
+
+    let mut line_start = span.start;
+    let mut edits = Vec::new();
+    for (old_line, new_line) in old.split('\n').zip(new.split('\n')) {
+        if old_line != new_line {
+            let (changed, replacement) = changed_span(old_line, new_line);
+            edits.push((
+                line_start + changed.start..line_start + changed.end,
+                Suggestion::ReplaceWith(replacement),
+            ));
+        }
+        line_start += old_line.chars().count() + 1;
+    }
+    edits.reverse();
+    Some(edits)
+}
+
+/// Waits until the editor shows `expected`: the native input of the previous edit lands later.
+fn wait_for_text(element: &AXUIElement, expected: &str) -> TextResult<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        if cf_type_to_string(&element.value()?).as_deref() == Some(expected) {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("editor did not take the previous edit".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 /// Maps Harper's character span to the UTF-16 selection and text a native editor needs.
@@ -147,6 +205,10 @@ fn apply_discord_edit(
     } else {
         span.start
     };
+    // A typed line break is Enter, which sends the message in chat apps.
+    if text.contains(['\n', '\r']) {
+        return Err("replacement spans several lines".into());
+    }
     let prefix = |n| current.chars().take(n).collect::<String>();
     let location =
         discord_prefix_offset(element, &prefix(start)).ok_or("unmapped selection start")?;
@@ -210,4 +272,40 @@ fn apply_discord_edit(
     down.post_to_pid(pid);
     up.post_to_pid(pid);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_line_replacement_becomes_one_edit_per_changed_line_last_first() {
+        let replace = |text: &str| Suggestion::ReplaceWith(text.chars().collect());
+        let edits = |snapshot: &str, span, text: &str| {
+            line_edits(snapshot, span, &replace(text)).map(|edits| {
+                edits
+                    .into_iter()
+                    .map(|(range, edit)| match edit {
+                        Suggestion::ReplaceWith(text) => (range, text.into_iter().collect()),
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<(_, String)>>()
+            })
+        };
+
+        // "hi\n" stays; the three selected lines start at 3, 11 and 16.
+        let snapshot = "hi\nteh cat\nsame\nis hear";
+        assert_eq!(
+            edits(snapshot, 3..23, "the cat\nsame\nis here"),
+            Some(vec![(21..23, "re".to_owned()), (4..6, "he".to_owned())])
+        );
+        // A single-line edit is passed through untouched.
+        assert_eq!(
+            edits(snapshot, 3..6, "the"),
+            Some(vec![(3..6, "the".to_owned())])
+        );
+        // Joining or splitting lines would need a typed line break.
+        assert_eq!(edits(snapshot, 3..23, "the cat same\nis here"), None);
+        assert_eq!(edits(snapshot, 3..10, "the\ncat"), None);
+    }
 }

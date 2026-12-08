@@ -21,6 +21,11 @@ export const MAIN_NAV_ITEMS: NavItem[] = [
 		gradient: 'linear-gradient(180deg, #3e8cff 0%, #1a5dd9 100%)',
 	},
 	{
+		id: 'writing',
+		label: 'Fix with LLM',
+		gradient: 'linear-gradient(180deg, #ffb84d 0%, #e07a10 100%)',
+	},
+	{
 		id: 'dictionary',
 		label: 'Dictionary',
 		gradient: 'linear-gradient(180deg, #f5a0c0 0%, #c75c9c 100%)',

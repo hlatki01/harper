@@ -1,16 +1,21 @@
 mod error;
 mod fonts;
+mod llm;
 mod render_state;
+mod shortcuts;
 mod window;
 mod window_manager;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 pub use error::Error;
 use window_manager::{WindowManager, WindowManagerCallbacks};
 
 use harper_core::{Document, linting::Lint};
 
+use crate::config::LlmConfig;
 use crate::os_broker::{LintText, OsBroker};
 use crate::rect::ActionableLint;
 
@@ -59,6 +64,12 @@ impl Highlighter {
                 },
             )?,
         })
+    }
+
+    /// Shares the LLM settings, which the caller keeps current as the user changes them.
+    pub fn with_llm_config(mut self, llm_config: Rc<RefCell<LlmConfig>>) -> Self {
+        self.window_manager.set_llm_config(llm_config);
+        self
     }
 
     pub fn run_window_for_each_monitor(self) -> Result<(), Error> {

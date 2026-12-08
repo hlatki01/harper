@@ -9,8 +9,12 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
+
+/// A highlighter that keeps dying is started again at most this often.
+const REVIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Wraps around a [`HighlighterWorker`] and turns it into a service that is easier to manage.
 /// We can start and stop it and simply provide a shared `Config` object that we can update whenever.
@@ -20,6 +24,8 @@ pub struct HighlighterService {
     app: tauri::AppHandle,
     worker: StdMutex<Option<HighlighterWorker>>,
     restarting: AtomicBool,
+    /// When the worker was last started, while it is meant to be running. `None` once stopped.
+    started_at: StdMutex<Option<Instant>>,
 }
 
 impl HighlighterService {
@@ -32,6 +38,7 @@ impl HighlighterService {
             app,
             worker: StdMutex::new(None),
             restarting: AtomicBool::new(false),
+            started_at: StdMutex::new(None),
         }
     }
 
@@ -50,12 +57,34 @@ impl HighlighterService {
             return Ok(true);
         }
 
+        // Recorded before spawning, so a failed start is also retried by `revive`.
+        *self
+            .started_at
+            .lock()
+            .expect("highlighter service lock poisoned") = Some(Instant::now());
         *worker = Some(HighlighterWorker::spawn(
             self.config.clone(),
             self.app.clone(),
         )?);
 
         Ok(true)
+    }
+
+    /// Starts the worker again if it died while it was meant to be running.
+    ///
+    /// The highlighter is a separate process and nothing else brings it back: without this, a
+    /// crash leaves the app open but doing nothing. Call it periodically.
+    pub fn revive(&self) -> io::Result<()> {
+        let due = self
+            .started_at
+            .lock()
+            .expect("highlighter service lock poisoned")
+            .is_some_and(|at| at.elapsed() >= REVIVE_INTERVAL);
+        if due && !self.is_running() {
+            eprintln!("The highlighter exited; starting it again.");
+            self.start()?;
+        }
+        Ok(())
     }
 
     /// Stop and reap the child before launching a replacement parent. Block service starts
@@ -80,6 +109,10 @@ impl HighlighterService {
         if let Some(mut worker) = worker.take() {
             worker.stop();
         }
+        *self
+            .started_at
+            .lock()
+            .expect("highlighter service lock poisoned") = None;
 
         false
     }

@@ -6,6 +6,7 @@ mod app_icons;
 mod core_foundation_utilities;
 mod focused_target;
 mod focused_window_pid;
+mod probe;
 mod screenshot;
 mod text_handler;
 mod window_stability;
@@ -36,7 +37,7 @@ use std::{
 };
 
 use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker};
-use crate::rect::ActionableLint;
+use crate::rect::{ActionableLint, TextSelection};
 
 use self::accessibility_activation::{
     ACCESSIBILITY_ACTIVATION_RETRY_INTERVAL, AccessibilityActivationState,
@@ -48,14 +49,19 @@ use self::accessibility_activation::{
 use self::accessibility_text::RectCollector;
 use self::core_foundation_utilities::ax_element_attribute;
 use self::focused_target::FocusedTarget;
+pub use self::probe::ax_probe;
 use self::screenshot::ScreenshotPoll;
 use self::window_stability::{
     WINDOW_MOVEMENT_SETTLE_DURATION, WindowMovementState, frontmost_window_frame_for_pid,
     settled_window_state, window_frame_changed,
 };
 
-/// Must match `identifier` in `tauri.conf.json`.
-const BUNDLE_ID: &str = "com.elijahpotter.harper-desktop";
+/// Must match `identifier` in `tauri.conf.json`. Builds with another identifier (such as a fork
+/// installed beside the official app) set `HARPER_DESKTOP_BUNDLE_ID` at compile time.
+const BUNDLE_ID: &str = match option_env!("HARPER_DESKTOP_BUNDLE_ID") {
+    Some(id) => id,
+    None => "com.elijahpotter.harper-desktop",
+};
 
 /// macOS implementation of the OS data the highlighter needs.
 ///
@@ -66,6 +72,8 @@ pub struct MacBroker {
     /// Tauri requires a Send broker; retained AX handles must stay on their capturing thread.
     /// The wrapper enforces that restriction for access and drop. Only the highlighter populates it.
     last_focused: Option<SendWrapper<FocusedTarget>>,
+    /// The selection found by the last `get_boxes`. It holds AX handles, like `last_focused`.
+    selection: Option<SendWrapper<TextSelection>>,
     is_integration_enabled: Box<dyn FnMut(&str) -> bool + Send + Sync>,
     application_icon_cache: Mutex<HashMap<String, Vec<u8>>>,
     text_handler: std::sync::Arc<text_handler::RoutingTextHandler>,
@@ -80,6 +88,7 @@ impl MacBroker {
     pub fn new(is_integration_enabled: impl FnMut(&str) -> bool + Send + Sync + 'static) -> Self {
         Self {
             last_focused: None,
+            selection: None,
             is_integration_enabled: Box::new(is_integration_enabled),
             application_icon_cache: Mutex::new(HashMap::new()),
             text_handler: Default::default(),
@@ -307,6 +316,7 @@ impl OsBroker for MacBroker {
     }
 
     fn get_boxes(&mut self, lint_text: &mut LintCallback) -> Option<Vec<ActionableLint>> {
+        self.selection = None;
         let focused_pid = match focused_window_pid::focused_window_pid() {
             Ok(pid) => pid,
             Err(err) => {
@@ -371,7 +381,17 @@ impl OsBroker for MacBroker {
 
         walker.walk(&focused, &collector);
 
+        self.selection = collector.take_selection().map(SendWrapper::new);
         collector.unwrap_rects()
+    }
+
+    fn take_selection(&mut self) -> Option<TextSelection> {
+        self.selection.take().map(SendWrapper::take)
+    }
+
+    fn caret_utf16(&self) -> Option<usize> {
+        let element = self.last_focused.as_deref()?.element.clone()?;
+        accessibility_text::selected_text_range(&element).map(|(start, _)| start)
     }
 
     fn cursor_position(&self) -> Option<egui::Pos2> {

@@ -1,0 +1,12 @@
+{
+	"productName": "Harper Fork",
+	"identifier": "dev.hlatki01.harper-fork",
+	"bundle": {
+		"createUpdaterArtifacts": false
+	},
+	"plugins": {
+		"updater": {
+			"endpoints": ["https://127.0.0.1:9/updates-disabled-in-fork"]
+		}
+	}
+}

@@ -1,16 +1,17 @@
 use super::text_handler::{TextHandler, TextTarget};
-use accessibility::attribute::AXUIElementAttributes;
+use accessibility::attribute::{AXAttribute, AXUIElementAttributes};
 use accessibility::ui_element::AXUIElement;
 use accessibility::{Error, TreeVisitor, TreeWalker, TreeWalkerFlow};
 use accessibility_sys::{
     AXUIElementCopyParameterizedAttributeValue, AXValueCreate, AXValueGetType, AXValueGetValue,
     AXValueRef, kAXBoundsForRangeParameterizedAttribute, kAXErrorIllegalArgument, kAXErrorNoValue,
-    kAXErrorParameterizedAttributeUnsupported, kAXErrorSuccess, kAXValueTypeCFRange,
-    kAXValueTypeCGRect,
+    kAXErrorParameterizedAttributeUnsupported, kAXErrorSuccess, kAXSelectedTextAttribute,
+    kAXValueTypeCFRange, kAXValueTypeCGRect,
 };
 use core::{ffi::c_void, mem::MaybeUninit};
 use core_foundation::base::{CFRange, CFType, TCFType};
 use core_foundation::string::CFString;
+use harper_core::{Span, linting::Suggestion};
 use objc2_foundation::NSRect;
 use std::sync::Arc;
 use std::{
@@ -18,7 +19,7 @@ use std::{
     ptr,
 };
 
-use crate::rect::{ActionableLint, Rect};
+use crate::rect::{ActionableLint, Rect, TextSelection};
 
 use super::LintCallback;
 
@@ -44,7 +45,123 @@ pub fn cf_type_to_string(value: &CFType) -> Option<String> {
         .then(|| unsafe { CFString::wrap_under_get_rule(value.as_CFTypeRef() as _) }.to_string())
 }
 
-/// Probes `AXBoundsForRange` for a specific text range on an element.
+/// Reads the selection of a text element as a UTF-16 start offset and length. A length of zero
+/// is a caret.
+pub fn selected_text_range(element: &AXUIElement) -> Option<(usize, usize)> {
+    let attr = CFString::new(accessibility_sys::kAXSelectedTextRangeAttribute);
+    let mut value = ptr::null();
+    let error = unsafe {
+        accessibility_sys::AXUIElementCopyAttributeValue(
+            element.as_concrete_TypeRef(),
+            attr.as_concrete_TypeRef(),
+            &mut value,
+        )
+    };
+    if error != kAXErrorSuccess || value.is_null() {
+        return None;
+    }
+
+    let value = unsafe { CFType::wrap_under_create_rule(value) };
+    let ax_value = value.as_CFTypeRef() as AXValueRef;
+    if unsafe { AXValueGetType(ax_value) } != kAXValueTypeCFRange {
+        return None;
+    }
+
+    let mut range = MaybeUninit::<CFRange>::uninit();
+    let ok = unsafe {
+        AXValueGetValue(
+            ax_value,
+            kAXValueTypeCFRange,
+            range.as_mut_ptr() as *mut c_void,
+        )
+    };
+    if !ok {
+        return None;
+    }
+
+    let range = unsafe { range.assume_init() };
+    Some((
+        usize::try_from(range.location).ok()?,
+        usize::try_from(range.length).ok()?,
+    ))
+}
+
+/// Where `selected` sits in `text`, as a char span: at the offset the app reports or, for apps
+/// whose offsets do not count like their text (line breaks in Chromium editors), at its only
+/// occurrence. `None` when the place cannot be told for sure.
+fn selection_span(text: &str, selected: &str, utf16_start: usize) -> Option<Span<char>> {
+    let length = selected.chars().count();
+    let mut units = 0;
+    let at_offset = text
+        .char_indices()
+        .enumerate()
+        .find(|(_, (_, c))| {
+            let here = units >= utf16_start;
+            units += c.len_utf16();
+            here
+        })
+        .filter(|(_, (byte, _))| text[*byte..].starts_with(selected))
+        .map(|(start, _)| start);
+
+    let start = at_offset.or_else(|| {
+        let mut places = text.match_indices(selected);
+        let (byte, _) = places.next().filter(|_| places.next().is_none())?;
+        Some(text[..byte].chars().count())
+    })?;
+    Some(Span::new(start, start + length))
+}
+
+/// Reads the text selected in `target`'s editor, whose whole text is `text`.
+///
+/// Selections of a single word are left alone: there is nothing to review in them.
+fn read_selection(
+    target: &TextTarget,
+    text: &str,
+    handler: Arc<dyn TextHandler>,
+) -> Option<TextSelection> {
+    let (utf16_start, utf16_length) = selected_text_range(&target.element)?;
+    if utf16_length == 0 {
+        return None;
+    }
+    let attribute = AXAttribute::<CFType>::new(&CFString::new(kAXSelectedTextAttribute));
+    let selected = target
+        .element
+        .attribute(&attribute)
+        .ok()
+        .and_then(|value| cf_type_to_string(&value))
+        .unwrap_or_else(|| {
+            let units: Vec<u16> = text
+                .encode_utf16()
+                .skip(utf16_start)
+                .take(utf16_length)
+                .collect();
+            String::from_utf16_lossy(&units)
+        });
+    selected.split_whitespace().nth(1)?;
+
+    let span = selection_span(text, &selected, utf16_start)?;
+    let rect = element_rect_for_text_range_with_fallback(&target.element, text, span.start, 1)?;
+    let (target, source) = (target.clone(), text.to_owned());
+    Some(TextSelection::new(rect, selected, move |new_text| {
+        let chars: Vec<char> = source.chars().collect();
+        let replaced: String = chars[..span.start]
+            .iter()
+            .copied()
+            .chain(new_text.chars())
+            .chain(chars[span.end..].iter().copied())
+            .collect();
+        let (span, replacement) = changed_span(&source, &replaced);
+        if let Err(error) = handler.write_text(
+            &target,
+            &source,
+            span,
+            &Suggestion::ReplaceWith(replacement),
+        ) {
+            eprintln!("Unable to replace the selection: {error}");
+        }
+    }))
+}
+
 pub fn probe_element_rect_for_text_range(
     element: &AXUIElement,
     start_index: isize,
@@ -137,6 +254,8 @@ fn rect_has_usable_text_metrics(rect: Rect) -> bool {
 /// Collects lint rectangles while walking supported text elements in an AX tree.
 pub struct RectCollector<'a> {
     rects: RefCell<Vec<ActionableLint>>,
+    /// The selection of the first text element that has one.
+    selection: RefCell<Option<TextSelection>>,
     pid: i32,
     bundle_id: Arc<str>,
     handler: Arc<dyn TextHandler>,
@@ -161,6 +280,11 @@ impl TreeVisitor for RectCollector<'_> {
             return TreeWalkerFlow::Continue;
         };
 
+        let mut selection = self.selection.borrow_mut();
+        if selection.is_none() {
+            *selection = read_selection(&target, &string, self.handler.clone());
+        }
+
         let mut rects = self.rects.borrow_mut();
         let organized_lints = (self.lint_text.borrow_mut())(&string);
 
@@ -180,23 +304,41 @@ impl TreeVisitor for RectCollector<'_> {
                     let suggestion_source_text = string.clone();
                     let span = lint.span;
                     let handler = self.handler.clone();
+                    let replace_target = target.clone();
+                    let replace_source_text = string.clone();
+                    let replace_handler = self.handler.clone();
 
-                    rects.push(ActionableLint::new(
-                        rect,
-                        rule_name.clone(),
-                        lint,
-                        source_text,
-                        move |suggestion| {
-                            if let Err(error) = handler.write_text(
-                                &target,
-                                &suggestion_source_text,
+                    rects.push(
+                        ActionableLint::new(
+                            rect,
+                            rule_name.clone(),
+                            lint,
+                            source_text,
+                            move |suggestion| {
+                                if let Err(error) = handler.write_text(
+                                    &target,
+                                    &suggestion_source_text,
+                                    span,
+                                    &suggestion,
+                                ) {
+                                    eprintln!("Unable to apply suggestion: {error}");
+                                }
+                            },
+                        )
+                        // A whole-text replacement is one suggestion over the part that changed,
+                        // so every app-specific handler supports it without new code.
+                        .with_replace_text(move |new_text| {
+                            let (span, replacement) = changed_span(&replace_source_text, &new_text);
+                            if let Err(error) = replace_handler.write_text(
+                                &replace_target,
+                                &replace_source_text,
                                 span,
-                                &suggestion,
+                                &Suggestion::ReplaceWith(replacement),
                             ) {
-                                eprintln!("Unable to apply suggestion: {error}");
+                                eprintln!("Unable to replace text: {error}");
                             }
-                        },
-                    ));
+                        }),
+                    );
                 }
             }
         }
@@ -204,6 +346,24 @@ impl TreeVisitor for RectCollector<'_> {
         TreeWalkerFlow::Continue
     }
     fn exit_element(&self, _element: &AXUIElement) {}
+}
+
+/// The smallest edit that turns `old` into `new`: the span of `old` between their common prefix
+/// and suffix, and what replaces it. Editing only that part keeps mentions, formatting and line
+/// breaks outside it untouched in rich editors.
+pub(super) fn changed_span(old: &str, new: &str) -> (Span<char>, Vec<char>) {
+    let old: Vec<char> = old.chars().collect();
+    let new: Vec<char> = new.chars().collect();
+    let shortest = old.len().min(new.len());
+    let prefix = (0..shortest).take_while(|&i| old[i] == new[i]).count();
+    let suffix = (0..shortest - prefix)
+        .take_while(|&i| old[old.len() - 1 - i] == new[new.len() - 1 - i])
+        .count();
+
+    (
+        Span::new(prefix, old.len() - suffix),
+        new[prefix..new.len() - suffix].to_vec(),
+    )
 }
 
 impl<'a> RectCollector<'a> {
@@ -218,10 +378,15 @@ impl<'a> RectCollector<'a> {
             bundle_id,
             handler,
             rects: RefCell::new(Vec::new()),
+            selection: RefCell::new(None),
             expected_rect_count: Cell::new(0),
             read_failed: Cell::new(false),
             lint_text: RefCell::new(lint_text),
         }
+    }
+
+    pub fn take_selection(&self) -> Option<TextSelection> {
+        self.selection.take()
     }
 
     pub fn unwrap_rects(self) -> Option<Vec<ActionableLint>> {
@@ -361,6 +526,37 @@ fn element_rect_for_text_range(
 mod tests {
     use super::*;
     use crate::rect::Rect;
+
+    #[test]
+    fn changed_span_covers_only_the_edited_middle() {
+        let edit = |old, new| {
+            let (span, text) = changed_span(old, new);
+            (span.start, span.end, text.into_iter().collect::<String>())
+        };
+
+        assert_eq!(
+            edit("hi @bob teh end\nok", "hi @bob the end\nok"),
+            (9, 11, "he".to_owned())
+        );
+        assert_eq!(edit("aa", "a"), (1, 2, String::new()));
+        assert_eq!(edit("a", "aa"), (1, 1, "a".to_owned()));
+        assert_eq!(edit("same", "same"), (4, 4, String::new()));
+    }
+
+    #[test]
+    fn selection_is_found_at_its_offset_or_at_its_only_occurrence() {
+        let span = |text, selected, start| {
+            selection_span(text, selected, start).map(|span| (span.start, span.end))
+        };
+
+        // "😀" is one char and two UTF-16 units.
+        assert_eq!(span("😀 see you soon", "you soon", 7), Some((6, 14)));
+        // The app left the line break out of its offsets: the only occurrence is used.
+        assert_eq!(span("hi all\nsee you soon", "you soon", 10), Some((11, 19)));
+        // Two candidates and none at the offset: no guessing.
+        assert_eq!(span("see you\nsee you", "see you", 3), None);
+        assert_eq!(span("see you", "gone", 0), None);
+    }
 
     #[test]
     fn supported_text_roles_include_text_area_and_text_field() {

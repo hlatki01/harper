@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -14,13 +16,18 @@ use super::Error;
 use super::IgnoreLint;
 use super::OpenSettings;
 use super::RefreshConfig;
+use super::llm::LlmFixer;
 use super::render_state::{HitTarget, RenderState};
+use super::shortcuts::{ShortcutAction, ShortcutState, with_shortcuts};
 use super::window::Window;
+use crate::config::LlmConfig;
 use crate::os_broker::{LintText, OsBroker};
 use crate::rect::ActionableLint;
 
 const OS_POLL_INTERVAL: Duration = Duration::from_millis(16);
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long after the last key the user counts as done typing.
+const TYPING_PAUSE: Duration = Duration::from_millis(1000);
 const OVERLAY_RESUME_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Owns the winit event loop and the overlay windows created for each monitor.
@@ -38,6 +45,7 @@ pub struct WindowManager {
     disable_rule: DisableRule,
     refresh_config: RefreshConfig,
     open_settings: OpenSettings,
+    llm_config: Rc<RefCell<LlmConfig>>,
 }
 
 pub struct WindowManagerCallbacks {
@@ -73,7 +81,12 @@ impl WindowManager {
             disable_rule: callbacks.disable_rule,
             refresh_config: callbacks.refresh_config,
             open_settings: callbacks.open_settings,
+            llm_config: Rc::default(),
         })
+    }
+
+    pub fn set_llm_config(&mut self, llm_config: Rc<RefCell<LlmConfig>>) {
+        self.llm_config = llm_config;
     }
 
     /// Seeds externally supplied lint rectangles before the event loop takes ownership of rendering.
@@ -96,10 +109,20 @@ impl WindowManager {
                 open_settings: self.open_settings,
             },
         );
+        app.llm_config = self.llm_config;
 
         // Polling and repaint deadlines wake the loop; unchanged overlays need no presentation.
         self.event_loop.set_control_flow(ControlFlow::Wait);
-        let result = self.event_loop.run_app(&mut app);
+        let event_loop = self.event_loop;
+        let proxy = event_loop.create_proxy();
+        let shortcuts = app.shortcuts.clone();
+        let result = with_shortcuts(
+            shortcuts,
+            move || {
+                let _ = proxy.send_event(());
+            },
+            || event_loop.run_app(&mut app),
+        );
 
         if let Some(error) = app.error {
             return Err(error);
@@ -163,10 +186,17 @@ struct WindowManagerApp {
     repaints: RepaintSchedule,
     refresh_config: RefreshConfig,
     hovered_lint: Option<usize>,
+    last_cursor_pos: Option<egui::Pos2>,
     cursor_hittest_enabled: bool,
     occluded_windows: HashSet<WindowId>,
     overlays_paused: bool,
     overlays_hidden: bool,
+    /// Shared with the global key tap: whether shortcuts are armed and which one is pending.
+    shortcuts: Rc<ShortcutState>,
+    llm: LlmFixer,
+    llm_config: Rc<RefCell<LlmConfig>>,
+    /// The LLM settings the remembered corrections were made with.
+    llm_config_seen: LlmConfig,
     error: Option<Error>,
 }
 
@@ -194,10 +224,15 @@ impl WindowManagerApp {
             repaints: RepaintSchedule::default(),
             refresh_config: callbacks.refresh_config,
             hovered_lint: None,
+            last_cursor_pos: None,
             cursor_hittest_enabled: false,
             occluded_windows: HashSet::new(),
             overlays_paused: false,
             overlays_hidden: false,
+            shortcuts: Rc::default(),
+            llm: LlmFixer::new(),
+            llm_config: Rc::default(),
+            llm_config_seen: LlmConfig::default(),
             error: None,
         }
     }
@@ -205,9 +240,40 @@ impl WindowManagerApp {
     /// Refreshes lint geometry from the OS broker inside the event loop so repaint requests happen on
     /// the same thread that owns the overlay windows.
     fn read_rect_updates(&mut self) {
-        if let Some(lints) = self.os_broker.get_boxes(self.lint_text.as_mut())
-            && self.render_state.set_lints(lints)
-        {
+        if let Some(lints) = self.os_broker.get_boxes(self.lint_text.as_mut()) {
+            // Only the LLM reviews a selection, so without it there is nothing to show.
+            let selection = self
+                .os_broker
+                .take_selection()
+                .filter(|_| self.llm_config.borrow().enabled);
+            let lints_changed = self.render_state.set_lints(lints);
+            if self.render_state.set_selection(selection) || lints_changed {
+                self.request_redraws();
+            }
+        }
+    }
+
+    /// Collects finished LLM corrections and asks for the next text once it has settled.
+    fn update_llm_fixes(&mut self) {
+        let mut redraw = false;
+        for (source, rewrite, fixed) in self.llm.poll() {
+            // An unusable answer is stored as "no change", so the same text is not asked again
+            // and the preview keeps Harper's rule-based correction.
+            let fixed = fixed.unwrap_or_else(|| source.clone());
+            redraw |= self.render_state.set_llm_fix(source, rewrite, fixed);
+        }
+
+        let config = self.llm_config.borrow();
+        // A correction answers one model and one style; changing the settings voids them all.
+        if !config.enabled || *config != self.llm_config_seen {
+            redraw |= self.render_state.clear_llm_fixes();
+            self.llm_config_seen = config.clone();
+        }
+        let next = self.render_state.next_llm_request();
+        self.llm.request_when_settled(&config, next, Instant::now());
+        drop(config);
+
+        if redraw {
             self.request_redraws();
         }
     }
@@ -255,6 +321,7 @@ impl WindowManagerApp {
         // Empty geometry also closes the popup. Do not resurrect an old selection or stale
         // highlights if the first accessibility read after restoring visibility fails.
         self.render_state.set_lints(Vec::new());
+        self.render_state.set_selection(None);
         self.hovered_lint = None;
         for window in &self.windows {
             // Restore visibility even if orderOut previously marked the window occluded. Waiting
@@ -283,6 +350,30 @@ impl WindowManagerApp {
             HitTarget::Lint(index) => Some(index),
             HitTarget::Popup | HitTarget::None => None,
         };
+
+        // The fix-all preview follows the mouse, but stays hidden after typing until the mouse
+        // moves: a pointer parked over an underline must not capture a Tab meant for the editor.
+        if self.last_cursor_pos != Some(cursor_pos) {
+            self.last_cursor_pos = Some(cursor_pos);
+            self.shortcuts.typing.set(false);
+        }
+        // Once typing pauses, the preview opens by itself on the last lint.
+        let paused = self
+            .shortcuts
+            .last_key
+            .get()
+            .is_some_and(|at| at.elapsed() >= TYPING_PAUSE);
+        let preview_lint = self
+            .hovered_lint
+            .filter(|_| paused || !self.shortcuts.typing.get())
+            .or_else(|| {
+                paused
+                    .then(|| self.render_state.last_replaceable_lint())
+                    .flatten()
+            });
+        if self.render_state.set_preview_lint(preview_lint) {
+            self.request_redraws();
+        }
 
         let should_enable_hittest = !matches!(hit_target, HitTarget::None);
 
@@ -318,6 +409,22 @@ impl WindowManagerApp {
 }
 
 impl ApplicationHandler for WindowManagerApp {
+    /// Woken by the key tap: run the pending keyboard shortcut on the lint at the caret.
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: ()) {
+        let Some(action) = self.shortcuts.pending.take() else {
+            return;
+        };
+        // Tab and Esc act on the previewed text; the other shortcuts need the caret.
+        let caret = matches!(action, ShortcutAction::ApplyFirst | ShortcutAction::Dismiss)
+            .then(|| self.os_broker.caret_utf16())
+            .flatten();
+        if self.render_state.run_shortcut(action, caret) {
+            self.request_redraws();
+            // Re-read the editor right away so the fixed lint disappears without waiting.
+            self.next_os_poll = Instant::now();
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.update_overlay_visibility() {
             self.error = Some(error);
@@ -341,6 +448,7 @@ impl ApplicationHandler for WindowManagerApp {
                 OVERLAY_RESUME_CHECK_INTERVAL
             } else {
                 self.read_rect_updates();
+                self.update_llm_fixes();
                 self.update_cursor_hittest(event_loop);
                 if was_paused {
                     self.request_redraws();
@@ -349,6 +457,18 @@ impl ApplicationHandler for WindowManagerApp {
             };
             // Schedule after the work finishes: slow accessibility reads must not create a busy loop.
             self.next_os_poll = Instant::now() + interval;
+            // Only swallow Ctrl+E/Ctrl+D while there is a visible lint to act on.
+            let overlays_visible = !self.overlays_hidden && !self.overlays_paused;
+            self.shortcuts
+                .armed
+                .set(overlays_visible && self.render_state.has_lints());
+            // Only swallow Tab while a card shows a text to accept, and Esc while a card is open.
+            self.shortcuts
+                .tab_armed
+                .set(overlays_visible && self.render_state.can_accept_preview());
+            self.shortcuts
+                .esc_armed
+                .set(overlays_visible && self.render_state.can_cancel_preview());
         }
 
         let now = Instant::now();

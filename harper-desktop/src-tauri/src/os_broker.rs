@@ -2,7 +2,7 @@ use harper_core::linting::Lint;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
-use crate::rect::ActionableLint;
+use crate::rect::{ActionableLint, TextSelection};
 
 pub type LintText = Box<dyn FnMut(&str) -> BTreeMap<String, Vec<Lint>>>;
 
@@ -41,6 +41,16 @@ pub trait OsBroker {
 
     /// Grab the position of the user's cursor on the screen.
     fn cursor_position(&self) -> Option<egui::Pos2>;
+
+    /// The text caret in the last focused editor, as a UTF-16 offset, when the app exposes it.
+    fn caret_utf16(&self) -> Option<usize> {
+        None
+    }
+
+    /// The text selected in the editor that the last [`Self::get_boxes`] read, handed over once.
+    fn take_selection(&mut self) -> Option<TextSelection> {
+        None
+    }
 
     /// Whether the OS currently requires the overlay to be hidden.
     /// Implementations may cache platform checks between calls.

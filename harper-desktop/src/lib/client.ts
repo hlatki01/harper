@@ -168,6 +168,29 @@ export class Client {
 		await invoke('set_debounce_ms', { debounceMs });
 	}
 
+	/** Settings for the optional local LLM that corrects a whole text at once. */
+	static async getLlmConfig(): Promise<LlmConfig> {
+		return await invoke<LlmConfig>('get_llm_config');
+	}
+
+	static async setLlmConfig(llmConfig: LlmConfig): Promise<void> {
+		await invoke('set_llm_config', { llmConfig });
+	}
+
+	/** Languages besides English whose spelling is checked, such as `pt_BR`. */
+	static async getLanguages(): Promise<string[]> {
+		return await invoke<string[]>('get_languages');
+	}
+
+	static async setLanguages(languages: string[]): Promise<void> {
+		await invoke('set_languages', { languages });
+	}
+
+	/** Languages the operating system can spell check, English included. */
+	static async getAvailableLanguages(): Promise<string[]> {
+		return await invoke<string[]>('get_available_languages');
+	}
+
 	/** Check if the app is configured to auto update. */
 	static async getAutoUpdate(): Promise<boolean> {
 		return await invoke<boolean>('get_auto_update');
@@ -352,3 +375,10 @@ function dialectToRustDialect(dialect: Dialect): RustDialect {
 			return 'American';
 	}
 }
+
+export type LlmConfig = {
+	enabled: boolean;
+	url: string;
+	model: string;
+	instructions: string;
+};

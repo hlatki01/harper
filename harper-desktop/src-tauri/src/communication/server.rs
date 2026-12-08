@@ -66,6 +66,12 @@ where
             Request::GetDebounceMs => Response::GetDebounceMs {
                 debounce_ms: self.config.lock().await.debounce_ms,
             },
+            Request::GetLlmConfig => Response::GetLlmConfig {
+                llm: self.config.lock().await.llm.clone(),
+            },
+            Request::GetLanguages => Response::GetLanguages {
+                languages: self.config.lock().await.languages.clone(),
+            },
             Request::GetIgnoredLints => Response::GetIgnoredLints {
                 ignored_lints: self.config.lock().await.ignored_lints.clone(),
             },

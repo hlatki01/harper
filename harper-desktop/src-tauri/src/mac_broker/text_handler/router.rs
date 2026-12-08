@@ -11,6 +11,8 @@ impl Default for RoutingTextHandler {
     fn default() -> Self {
         let mut handlers: HashMap<_, Box<dyn TextHandler>> = HashMap::new();
         handlers.insert("com.hnc.Discord", Box::new(DiscordTextHandler));
+        // Slack's editor ignores AXValue writes too; it needs the same native input.
+        handlers.insert("com.tinyspeck.slackmacgap", Box::new(DiscordTextHandler));
         Self {
             handlers,
             fallback: Box::new(DefaultTextHandler),

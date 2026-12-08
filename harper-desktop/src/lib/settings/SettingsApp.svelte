@@ -22,7 +22,7 @@ let onboardingError = '';
 
 const titleMap: Record<SectionId, string> = {
 	general: 'General',
-	writing: 'Writing',
+	writing: 'Fix with LLM',
 	dictionary: 'Dictionary',
 	shortcuts: 'Shortcuts',
 	rules: 'Rules',

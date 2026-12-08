@@ -66,6 +66,33 @@ pub struct ActionableLint {
     pub lint: Lint,
     pub source_text: String,
     apply_suggestion: Option<Box<dyn FnOnce(Suggestion)>>,
+    /// Replaces the whole text of the editor this lint came from. `None` when unsupported.
+    replace_text: Option<Box<dyn FnOnce(String)>>,
+}
+
+/// The text the user selected in an editor, with the OS-specific action that replaces it.
+pub struct TextSelection {
+    /// Where the selection starts on screen.
+    pub rect: Rect,
+    pub text: String,
+    replace: Option<Box<dyn FnOnce(String)>>,
+}
+
+impl TextSelection {
+    pub fn new(rect: Rect, text: String, replace: impl FnOnce(String) + 'static) -> Self {
+        Self {
+            rect,
+            text,
+            replace: Some(Box::new(replace)),
+        }
+    }
+
+    /// Puts `new_text` in place of the selected text. Only the first call does anything.
+    pub fn replace(&mut self, new_text: String) {
+        if let Some(replace) = self.replace.take() {
+            replace(new_text);
+        }
+    }
 }
 
 impl PositionedLint {
@@ -88,6 +115,23 @@ impl ActionableLint {
             lint,
             source_text,
             apply_suggestion: Some(Box::new(apply_suggestion)),
+            replace_text: None,
+        }
+    }
+
+    /// Adds the action that replaces the editor's whole text, used to fix every lint at once.
+    pub fn with_replace_text(mut self, replace_text: impl FnOnce(String) + 'static) -> Self {
+        self.replace_text = Some(Box::new(replace_text));
+        self
+    }
+
+    pub fn can_replace_text(&self) -> bool {
+        self.replace_text.is_some()
+    }
+
+    pub fn replace_text(&mut self, new_text: String) {
+        if let Some(replace_text) = self.replace_text.take() {
+            replace_text(new_text);
         }
     }
 

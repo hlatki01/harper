@@ -3,23 +3,29 @@ mod popup_layout;
 mod render_lint_card;
 mod tips;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use egui_commonmark::CommonMarkCache;
-use harper_core::{Document, linting::LintKind};
+use harper_core::{
+    Document, Span,
+    linting::{LintKind, Suggestion},
+};
 
 use self::{
     draw_highlight::draw_highlight,
     popup_layout::{PopupLayout, approach},
     render_lint_card::{
-        FIRST_ROW_OFFSET, LintCardAction, TipLayout, popup_layout_for_lint, render_lint_card,
-        row_count, sidebar_target,
+        FIRST_ROW_OFFSET, LintCardAction, RewriteAction, TipLayout, popup_layout_for_lint,
+        render_fix_all_card, render_lint_card, render_rewrite_modal, row_count, sidebar_target,
     },
 };
+use super::llm::Task;
+use super::shortcuts::ShortcutAction;
 use super::{AddToDictionary, DisableRule, IgnoreLint, OpenSettings};
 use crate::{
     lint_kind_color::lint_kind_color,
-    rect::{ActionableLint, Rect},
+    rect::{ActionableLint, Rect, TextSelection},
 };
 
 /// A lint marker, popup, or empty overlay region found during cursor hit-testing.
@@ -72,7 +78,50 @@ pub struct RenderState {
     disable_rule: DisableRule,
 
     open_settings: OpenSettings,
+
+    /// The lint whose text gets the "whole text corrected" preview card: the one under the
+    /// mouse or, once typing pauses, the last one.
+    preview_lint: Option<usize>,
+
+    /// The text whose preview was closed with Esc. It stays closed until the text changes.
+    dismissed_preview: Option<String>,
+
+    /// Answers from the local LLM, keyed by the exact text they answer and by whether a rewrite
+    /// in the user's tone was asked for (instead of proofreading only).
+    llm_fixes: HashMap<(String, Task), String>,
+
+    /// The text selected in the editor, which the LLM reviews as a whole.
+    selection: Option<TextSelection>,
+
+    /// The selected text the user asked to rewrite in their tone.
+    rewrite_selection: Option<(String, Task)>,
+
+    /// Screen bounds of the selection card or rewrite modal as last drawn, for hit-testing their
+    /// buttons. It outlives lint refreshes and counts only while one of them is showing.
+    rendered_selection_card: Option<egui::Rect>,
 }
+
+/// What the LLM made of the selected text, as shown on the selection card.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectionReview {
+    /// The LLM has not answered yet.
+    Pending,
+    /// The LLM would change nothing, or its answer was not usable.
+    Unchanged,
+    /// The text that Tab puts in place of the selection.
+    Suggestion(String),
+}
+
+/// The corrected version of a hovered text, as shown in the preview card.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixAllPreview {
+    lint: usize,
+    pub text: String,
+    pub from_llm: bool,
+}
+
+/// Bound on remembered LLM corrections; reaching it clears them all.
+const MAX_LLM_FIXES: usize = 32;
 
 impl RenderState {
     /// Creates render state through `set_lints` so initial lint data gets the same stale-popup guard
@@ -97,6 +146,12 @@ impl RenderState {
             add_to_dictionary,
             disable_rule,
             open_settings,
+            preview_lint: None,
+            dismissed_preview: None,
+            llm_fixes: HashMap::new(),
+            selection: None,
+            rewrite_selection: None,
+            rendered_selection_card: None,
         };
         state.set_lints(rects);
         state
@@ -191,11 +246,271 @@ impl RenderState {
         self.current_sidebar_position = FIRST_ROW_OFFSET;
     }
 
+    /// The last lint whose editor accepts a whole-text replacement: the one nearest to what was
+    /// typed last, where the preview opens by itself.
+    pub fn last_replaceable_lint(&self) -> Option<usize> {
+        self.lints()
+            .iter()
+            .rposition(ActionableLint::can_replace_text)
+    }
+
+    /// Sets the lint to preview (or none). Returns whether the preview card may have changed.
+    pub fn set_preview_lint(&mut self, lint: Option<usize>) -> bool {
+        let changed = self.preview_lint != lint;
+        self.preview_lint = lint;
+        changed
+    }
+
+    /// Stores the LLM's answer for `source`. Returns whether a visible card may have changed.
+    pub fn set_llm_fix(&mut self, source: String, task: Task, fixed: String) -> bool {
+        if self.llm_fixes.len() >= MAX_LLM_FIXES {
+            self.llm_fixes.clear();
+        }
+        self.llm_fixes.insert((source, task), fixed);
+        self.preview_lint.is_some() || self.selection.is_some()
+    }
+
+    /// Saves the editor's selection. Returns whether the selection card may have changed.
+    ///
+    /// A different selection starts over: proofreading first, and no card closed with Esc.
+    pub fn set_selection(&mut self, selection: Option<TextSelection>) -> bool {
+        let text = |selection: &Option<TextSelection>| selection.as_ref().map(|s| s.text.clone());
+        let same_text = text(&self.selection) == text(&selection);
+        let same_place =
+            self.selection.as_ref().map(|s| s.rect) == selection.as_ref().map(|s| s.rect);
+        if !same_text {
+            self.rewrite_selection = None;
+            if self.selection.is_some() && self.dismissed_preview == text(&self.selection) {
+                self.dismissed_preview = None;
+            }
+        }
+        self.selection = selection;
+        !(same_text && same_place)
+    }
+
+    /// What to ask the LLM about the selected `text`: proofreading, or the rewrite the user chose.
+    fn selection_task(&self, text: &str) -> Task {
+        self.rewrite_selection
+            .as_ref()
+            .filter(|(selected, _)| selected == text)
+            .map_or(Task::Proofread, |(_, task)| *task)
+    }
+
+    /// Asks for a rewrite of the selection; for the rewrite on screen, that is another version.
+    fn rewrite_selection_as(&mut self, task: Task) {
+        if let Some(text) = self.selection.as_ref().map(|s| s.text.clone()) {
+            self.llm_fixes.remove(&(text.clone(), task));
+            self.rewrite_selection = Some((text, task));
+        }
+    }
+
+    /// What the LLM answered for the selection, unless a popup is open or the card was closed
+    /// with Esc.
+    fn selection_answer(&self) -> Option<SelectionReview> {
+        let selection = self.selection.as_ref()?;
+        if self.highlighted_lint.is_some()
+            || self.dismissed_preview.as_ref() == Some(&selection.text)
+        {
+            return None;
+        }
+        let task = self.selection_task(&selection.text);
+        Some(match self.llm_fixes.get(&(selection.text.clone(), task)) {
+            None => SelectionReview::Pending,
+            Some(answer) if *answer == selection.text => SelectionReview::Unchanged,
+            Some(answer) => SelectionReview::Suggestion(answer.clone()),
+        })
+    }
+
+    /// The selection card's content.
+    ///
+    /// Nothing shows while the first review is on its way, so a selection that is still being
+    /// dragged does not flash a card. A rewrite was asked for with a click and shows its wait.
+    pub fn selection_review(&self) -> Option<SelectionReview> {
+        self.selection_answer().filter(|review| {
+            *review != SelectionReview::Pending || self.rewrite_selection.is_some()
+        })
+    }
+
+    /// Replaces the selection with the suggestion on its card.
+    fn apply_selection_review(&mut self) -> bool {
+        let Some(SelectionReview::Suggestion(text)) = self.selection_review() else {
+            return false;
+        };
+        if let Some(mut selection) = self.selection.take() {
+            selection.replace(text);
+        }
+        true
+    }
+
+    /// Whether Tab has a text to put in place.
+    pub fn can_accept_preview(&self) -> bool {
+        self.fix_all_preview().is_some()
+            || matches!(
+                self.selection_review(),
+                Some(SelectionReview::Suggestion(_))
+            )
+    }
+
+    /// Whether Esc has a card to close.
+    pub fn can_cancel_preview(&self) -> bool {
+        self.fix_all_preview().is_some() || self.selection_review().is_some()
+    }
+
+    /// Forgets every LLM correction. Returns whether there were any.
+    pub fn clear_llm_fixes(&mut self) -> bool {
+        let had_fixes = !self.llm_fixes.is_empty();
+        self.llm_fixes.clear();
+        had_fixes
+    }
+
+    /// The next text to send to the LLM and what to ask about it: the selection first, then a
+    /// text that has lints and no correction yet.
+    pub fn next_llm_request(&self) -> Option<(&str, Task)> {
+        if let Some(selection) = &self.selection
+            && self.selection_answer() == Some(SelectionReview::Pending)
+        {
+            return Some((&selection.text, self.selection_task(&selection.text)));
+        }
+
+        self.lints()
+            .iter()
+            .filter(|lint| lint.can_replace_text())
+            .map(|lint| lint.source_text.as_str())
+            .find(|text| {
+                !self
+                    .llm_fixes
+                    .contains_key(&((*text).to_owned(), Task::Proofread))
+            })
+            .map(|text| (text, Task::Proofread))
+    }
+
+    /// The whole-text correction for the hovered lint's text, unless a popup is open or a
+    /// selection has the user's attention.
+    ///
+    /// Prefers the LLM's correction of exactly this text; otherwise applies every Harper suggestion.
+    pub fn fix_all_preview(&self) -> Option<FixAllPreview> {
+        if self.highlighted_lint.is_some() || self.selection.is_some() {
+            return None;
+        }
+        let lint = self.preview_lint?;
+        let actionable_lint = self.lints().get(lint)?;
+        if !actionable_lint.can_replace_text() {
+            return None;
+        }
+
+        let source = &actionable_lint.source_text;
+        if self.dismissed_preview.as_ref() == Some(source) {
+            return None;
+        }
+        if let Some(text) = self
+            .llm_fixes
+            .get(&(source.clone(), Task::Proofread))
+            .filter(|text| *text != source)
+        {
+            return Some(FixAllPreview {
+                lint,
+                text: text.clone(),
+                from_llm: true,
+            });
+        }
+
+        Some(FixAllPreview {
+            lint,
+            text: fix_all_by_rules(self.lints(), lint)?,
+            from_llm: false,
+        })
+    }
+
+    /// Replaces the hovered text with exactly what the preview card shows.
+    pub fn apply_fix_all_preview(&mut self) -> bool {
+        let Some(preview) = self.fix_all_preview() else {
+            return false;
+        };
+        if let Some(actionable_lint) = self
+            .last_lints
+            .as_mut()
+            .and_then(|lints| lints.get_mut(preview.lint))
+        {
+            actionable_lint.replace_text(preview.text);
+        }
+        self.preview_lint = None;
+        true
+    }
+
+    /// Whether any lint is on screen, i.e. whether a keyboard shortcut has something to act on.
+    pub fn has_lints(&self) -> bool {
+        !self.lints().is_empty()
+    }
+
+    /// Runs a keyboard shortcut on the open popup's lint or, failing that, the lint at the caret.
+    ///
+    /// `caret_utf16` is the editor's caret as macOS reports it (UTF-16 offset). Returns whether a
+    /// lint was acted on.
+    pub fn run_shortcut(&mut self, action: ShortcutAction, caret_utf16: Option<usize>) -> bool {
+        match action {
+            ShortcutAction::ApplyAll => {
+                return self.apply_selection_review() || self.apply_fix_all_preview();
+            }
+            ShortcutAction::CancelAll => {
+                let shown = if self.selection_review().is_some() {
+                    self.selection.as_ref().map(|s| s.text.clone())
+                } else {
+                    self.fix_all_preview()
+                        .map(|preview| self.lints()[preview.lint].source_text.clone())
+                };
+                let Some(text) = shown else {
+                    return false;
+                };
+                self.dismissed_preview = Some(text);
+                return true;
+            }
+            ShortcutAction::ApplyFirst | ShortcutAction::Dismiss => {}
+        }
+        let needs_suggestion = action == ShortcutAction::ApplyFirst;
+        let Some(index) = target_lint(
+            self.lints(),
+            self.highlighted_lint,
+            caret_utf16,
+            needs_suggestion,
+        ) else {
+            return false;
+        };
+
+        match action {
+            ShortcutAction::ApplyFirst => {
+                if let Some(actionable_lint) = self
+                    .last_lints
+                    .as_mut()
+                    .and_then(|lints| lints.get_mut(index))
+                    && let Some(suggestion) = actionable_lint.lint.suggestions.first().cloned()
+                {
+                    actionable_lint.apply_suggestion(suggestion);
+                }
+            }
+            ShortcutAction::Dismiss => {
+                if let Some(actionable_lint) = self.lints().get(index) {
+                    let lint = actionable_lint.lint.clone();
+                    let document =
+                        Document::new_markdown_default_curated(&actionable_lint.source_text);
+                    (self.ignore_lint)(&lint, &document);
+                }
+            }
+            ShortcutAction::ApplyAll | ShortcutAction::CancelAll => {}
+        }
+
+        self.close_popup();
+        true
+    }
+
     /// Checks if a given position touches a hit target.
     pub fn hit_target_at_pos(&self, pos: egui::Pos2) -> HitTarget {
         if self
             .popup_layout()
             .is_some_and(|layout| layout.contains(pos))
+            || (self.selection_review().is_some()
+                && self
+                    .rendered_selection_card
+                    .is_some_and(|card| card.contains(pos)))
         {
             return HitTarget::Popup;
         }
@@ -355,7 +670,152 @@ impl RenderState {
                 ui.ctx().request_repaint();
             }
         }
+
+        if let Some(preview) = self.fix_all_preview()
+            && let Some(actionable_lint) = self.lints().get(preview.lint)
+            && popup_window(screen_rects, &actionable_lint.rect) == Some(window)
+        {
+            let hint = if preview.from_llm {
+                "Tab to accept · Esc to cancel · local LLM"
+            } else {
+                "Tab to accept · Esc to cancel · Harper rules"
+            };
+            render_fix_all_card(
+                ui,
+                &to_window_space(&actionable_lint.rect, window_rect),
+                &preview.text,
+                hint,
+                None,
+            );
+        }
+
+        if let Some(review) = self.selection_review()
+            && let Some((rect, selected)) =
+                self.selection.as_ref().map(|s| (s.rect, s.text.clone()))
+            && popup_window(screen_rects, &rect) == Some(window)
+        {
+            let to_screen = window_rect.min.to_vec2();
+            if let Some(task) = self.rewrite_selection.as_ref().map(|(_, task)| *task) {
+                let (modal, action) = render_rewrite_modal(ui, &selected, &review, task);
+                self.rendered_selection_card = Some(modal.translate(to_screen));
+                match action {
+                    Some(RewriteAction::Rewrite(task)) => self.rewrite_selection_as(task),
+                    Some(RewriteAction::Accept) => {
+                        self.apply_selection_review();
+                    }
+                    None => {}
+                }
+                if action.is_some() {
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                let (text, hint) = match &review {
+                    SelectionReview::Suggestion(text) => {
+                        (text.as_str(), "Tab to accept · Esc to cancel")
+                    }
+                    _ => ("No mistakes found.", "Esc to close"),
+                };
+                let (card, rewrite_clicked) = render_fix_all_card(
+                    ui,
+                    &to_window_space(&rect, window_rect),
+                    text,
+                    hint,
+                    Some("Rewrite"),
+                );
+                self.rendered_selection_card = Some(card.translate(to_screen));
+                if rewrite_clicked {
+                    self.rewrite_selection_as(Task::MyTone);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
     }
+}
+
+/// Applies the first suggestion of every lint in the same text as `lints[index]`.
+///
+/// Overlapping lints keep only the first one, so two fixes never rewrite the same characters.
+/// Returns `None` when nothing would change.
+fn fix_all_by_rules(lints: &[ActionableLint], index: usize) -> Option<String> {
+    let source = &lints.get(index)?.source_text;
+    let mut edits: Vec<(Span<char>, &Suggestion)> = lints
+        .iter()
+        .filter(|lint| &lint.source_text == source)
+        .filter_map(|lint| Some((lint.lint.span, lint.lint.suggestions.first()?)))
+        .collect();
+    edits.sort_by_key(|(span, _)| (span.start, span.end));
+
+    let mut kept: Vec<(Span<char>, &Suggestion)> = Vec::new();
+    for edit in edits {
+        if kept
+            .last()
+            .is_none_or(|(previous, _)| edit.0.start >= previous.end)
+        {
+            kept.push(edit);
+        }
+    }
+
+    // Apply from the end so earlier spans keep their offsets.
+    let mut chars: Vec<char> = source.chars().collect();
+    for (span, suggestion) in kept.into_iter().rev() {
+        suggestion.apply(span, &mut chars);
+    }
+
+    let fixed: String = chars.into_iter().collect();
+    (fixed != *source).then_some(fixed)
+}
+
+/// Picks the lint a keyboard shortcut should act on.
+///
+/// Order: the open popup's lint; a lint containing or touching the caret; the closest lint ending
+/// before the caret; with no caret, the last lint in the text. A lint after the caret is never
+/// picked, so a shortcut cannot change text the user has not reached yet.
+fn target_lint(
+    lints: &[ActionableLint],
+    highlighted: Option<usize>,
+    caret_utf16: Option<usize>,
+    needs_suggestion: bool,
+) -> Option<usize> {
+    let eligible = |index: &usize| !needs_suggestion || !lints[*index].lint.suggestions.is_empty();
+
+    if let Some(index) = highlighted
+        .filter(|index| *index < lints.len())
+        .filter(eligible)
+    {
+        return Some(index);
+    }
+
+    let candidates = (0..lints.len()).filter(eligible);
+
+    let Some(caret_utf16) = caret_utf16 else {
+        return candidates.max_by_key(|index| lints[*index].lint.span.start);
+    };
+
+    let mut best: Option<(usize, usize)> = None; // (index, span end)
+    for index in candidates {
+        let span = lints[index].lint.span;
+        let caret = utf16_to_char_offset(&lints[index].source_text, caret_utf16);
+        if span.start <= caret && caret <= span.end {
+            return Some(index);
+        }
+        if span.end <= caret && best.is_none_or(|(_, end)| span.end > end) {
+            best = Some((index, span.end));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Converts a UTF-16 offset (what macOS Accessibility reports) into a char offset (what Harper
+/// spans use). Offsets past the end clamp to the text's length.
+fn utf16_to_char_offset(text: &str, utf16_offset: usize) -> usize {
+    let mut utf16_seen = 0;
+    for (chars_seen, ch) in text.chars().enumerate() {
+        if utf16_seen >= utf16_offset {
+            return chars_seen;
+        }
+        utf16_seen += ch.len_utf16();
+    }
+    text.chars().count()
 }
 
 /// Compares the ordered, display-relevant lint data without comparing OS suggestion callbacks.
@@ -419,7 +879,11 @@ mod tests {
         Span,
         linting::{Lint, Suggestion},
     };
-    use std::{cell::Cell, rc::Rc, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
 
     fn lint_at(x: f64) -> ActionableLint {
         ActionableLint::new(
@@ -737,5 +1201,376 @@ mod tests {
 
         assert_eq!(popup_window(&SCREENS, &on_edge), Some(0));
         assert_eq!(popup_window(&[EXTERNAL, BUILT_IN], &on_edge), Some(0));
+    }
+
+    /// "teh cat sat on teh mat": lints on both "teh" (chars 0..3 and 15..18).
+    fn two_lints(applied: Rc<Cell<Option<usize>>>) -> Vec<ActionableLint> {
+        let source = "teh cat sat on teh mat";
+        [(0, 3), (15, 18)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start, end))| {
+                let applied = applied.clone();
+                ActionableLint::new(
+                    Rect::new(index as f64 * 100.0, 100.0, 40.0, 20.0),
+                    "SpellCheck".to_owned(),
+                    Lint {
+                        span: Span::new(start, end),
+                        suggestions: vec![Suggestion::ReplaceWith("the".chars().collect())],
+                        ..Lint::default()
+                    },
+                    source.to_owned(),
+                    move |_| applied.set(Some(index)),
+                )
+            })
+            .collect()
+    }
+
+    /// `two_lints`, each able to replace the whole text; `replaced` records what was written.
+    fn two_replaceable_lints(replaced: Rc<RefCell<Option<String>>>) -> Vec<ActionableLint> {
+        two_lints(Rc::default())
+            .into_iter()
+            .map(|lint| {
+                let replaced = replaced.clone();
+                lint.with_replace_text(move |text| *replaced.borrow_mut() = Some(text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fix_all_by_rules_applies_every_first_suggestion() {
+        let lints = two_lints(Rc::default());
+        assert_eq!(
+            fix_all_by_rules(&lints, 0).as_deref(),
+            Some("the cat sat on the mat")
+        );
+    }
+
+    #[test]
+    fn fix_all_by_rules_keeps_first_of_overlapping_lints_and_handles_length_changes() {
+        let mut lints = two_lints(Rc::default());
+        // Overlaps the first lint (0..3) and would rewrite the same characters.
+        lints.push(ActionableLint::new(
+            Rect::new(0.0, 0.0, 1.0, 1.0),
+            "Other".to_owned(),
+            Lint {
+                span: Span::new(2, 7),
+                suggestions: vec![Suggestion::Remove],
+                ..Lint::default()
+            },
+            "teh cat sat on teh mat".to_owned(),
+            |_| {},
+        ));
+        lints[0].lint.suggestions = vec![Suggestion::ReplaceWith("that".chars().collect())];
+
+        assert_eq!(
+            fix_all_by_rules(&lints, 1).as_deref(),
+            Some("that cat sat on the mat")
+        );
+    }
+
+    #[test]
+    fn fix_all_by_rules_is_none_without_suggestions() {
+        let mut lints = two_lints(Rc::default());
+        for lint in &mut lints {
+            lint.lint.suggestions.clear();
+        }
+        assert_eq!(fix_all_by_rules(&lints, 0), None);
+    }
+
+    #[test]
+    fn preview_needs_hover_and_closed_popup_then_tab_replaces_whole_text() {
+        let replaced = Rc::new(RefCell::new(None));
+        let mut state = state(two_replaceable_lints(replaced.clone()));
+        assert_eq!(state.fix_all_preview(), None);
+        assert!(!state.apply_fix_all_preview());
+
+        state.set_preview_lint(Some(1));
+        state.set_highlighted_lint(Some(0));
+        assert_eq!(state.fix_all_preview(), None);
+        state.close_popup();
+
+        let preview = state.fix_all_preview().unwrap();
+        assert_eq!(preview.text, "the cat sat on the mat");
+        assert!(!preview.from_llm);
+
+        assert!(state.apply_fix_all_preview());
+        assert_eq!(replaced.borrow().as_deref(), Some("the cat sat on the mat"));
+        assert_eq!(state.fix_all_preview(), None);
+    }
+
+    #[test]
+    fn escape_closes_the_preview_of_this_text_only() {
+        let mut state = state(two_replaceable_lints(Rc::default()));
+        assert_eq!(state.last_replaceable_lint(), Some(1));
+        assert!(!state.run_shortcut(ShortcutAction::CancelAll, None));
+
+        state.set_preview_lint(state.last_replaceable_lint());
+        assert!(state.run_shortcut(ShortcutAction::CancelAll, None));
+        assert_eq!(state.fix_all_preview(), None);
+        assert!(!state.run_shortcut(ShortcutAction::ApplyAll, None));
+
+        state.dismissed_preview = Some("an older text".to_owned());
+        assert!(state.fix_all_preview().is_some());
+    }
+
+    #[test]
+    fn preview_prefers_llm_fix_for_the_exact_text_only() {
+        let mut state = state(two_replaceable_lints(Rc::default()));
+        state.set_preview_lint(Some(0));
+        assert_eq!(
+            state.next_llm_request(),
+            Some(("teh cat sat on teh mat", Task::Proofread))
+        );
+
+        state.set_llm_fix(
+            "another text".to_owned(),
+            Task::Proofread,
+            "nope".to_owned(),
+        );
+        assert!(!state.fix_all_preview().unwrap().from_llm);
+
+        state.set_llm_fix(
+            "teh cat sat on teh mat".to_owned(),
+            Task::Proofread,
+            "The cat sat on the mat.".to_owned(),
+        );
+        let preview = state.fix_all_preview().unwrap();
+        assert_eq!(preview.text, "The cat sat on the mat.");
+        assert!(preview.from_llm);
+        assert_eq!(state.next_llm_request(), None);
+    }
+
+    fn selection(text: &str, replaced: Rc<RefCell<Option<String>>>) -> Option<TextSelection> {
+        Some(TextSelection::new(
+            Rect::new(10.0, 500.0, 8.0, 16.0),
+            text.to_owned(),
+            move |new_text| *replaced.borrow_mut() = Some(new_text),
+        ))
+    }
+
+    #[test]
+    fn selection_is_reviewed_then_rewritten_on_request_and_tab_replaces_it() {
+        let replaced = Rc::new(RefCell::new(None));
+        let mut state = state(two_replaceable_lints(Rc::default()));
+        state.set_preview_lint(Some(0));
+
+        // The selection goes to the LLM first and hides the whole-text preview.
+        assert!(state.set_selection(selection("see you tomorow", replaced.clone())));
+        assert_eq!(state.fix_all_preview(), None);
+        assert_eq!(
+            state.next_llm_request(),
+            Some(("see you tomorow", Task::Proofread))
+        );
+        // No card, and no swallowed key, until the LLM answers.
+        assert_eq!(state.selection_review(), None);
+        assert!(!state.can_cancel_preview() && !state.can_accept_preview());
+
+        state.set_llm_fix(
+            "see you tomorow".to_owned(),
+            Task::Proofread,
+            "see you tomorrow".to_owned(),
+        );
+        assert_eq!(
+            state.selection_review(),
+            Some(SelectionReview::Suggestion("see you tomorrow".to_owned()))
+        );
+        assert!(state.can_accept_preview());
+
+        // The drawn card takes the mouse, so its button can be clicked.
+        paint_frame(&mut state, &egui::Context::default(), 0, Vec::new());
+        // Every OS poll refreshes the lints; the card must keep taking the mouse after it.
+        state.set_lints(Vec::new());
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(20.0, 480.0)),
+            HitTarget::Popup
+        );
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(20.0, 300.0)),
+            HitTarget::None
+        );
+
+        // The button asks for the rewrite of the same selection.
+        state.rewrite_selection_as(Task::MyTone);
+        assert_eq!(state.selection_review(), Some(SelectionReview::Pending));
+        assert_eq!(
+            state.next_llm_request(),
+            Some(("see you tomorow", Task::MyTone))
+        );
+        state.set_llm_fix(
+            "see you tomorow".to_owned(),
+            Task::MyTone,
+            "Catch you tomorrow!".to_owned(),
+        );
+        assert!(state.can_accept_preview());
+
+        // Another option asks again, and so does the option already on screen.
+        for _ in 0..2 {
+            state.rewrite_selection_as(Task::Shorter);
+            assert_eq!(state.selection_review(), Some(SelectionReview::Pending));
+            assert_eq!(
+                state.next_llm_request(),
+                Some(("see you tomorow", Task::Shorter))
+            );
+            state.set_llm_fix(
+                "see you tomorow".to_owned(),
+                Task::Shorter,
+                "See you then!".to_owned(),
+            );
+        }
+
+        // The rewrite shows in a modal in the middle of the screen, which also takes the mouse.
+        // egui measures a centered area on its first frame and places it on the second.
+        let context = egui::Context::default();
+        assert_eq!(
+            paint_frame(&mut state, &context, 0, Vec::new()),
+            Duration::ZERO
+        );
+        paint_frame(&mut state, &context, 0, Vec::new());
+        assert_eq!(
+            state.hit_target_at_pos(SCREENS[0].center()),
+            HitTarget::Popup
+        );
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(20.0, 480.0)),
+            HitTarget::None
+        );
+
+        assert!(state.run_shortcut(ShortcutAction::ApplyAll, None));
+        assert_eq!(replaced.borrow().as_deref(), Some("See you then!"));
+        assert_eq!(state.selection_review(), None);
+    }
+
+    #[test]
+    fn selection_card_and_rewrite_modal_stop_requesting_frames() {
+        let mut state = state(Vec::new());
+        state.set_selection(selection("all good here", Rc::default()));
+        state.set_llm_fix(
+            "all good here".to_owned(),
+            Task::Proofread,
+            "All good.".to_owned(),
+        );
+        let context = egui::Context::default();
+        let delays: Vec<_> = (0..12)
+            .map(|_| paint_frame(&mut state, &context, 0, Vec::new()))
+            .collect();
+        assert_eq!(delays[11], Duration::MAX);
+
+        state.rewrite_selection_as(Task::MyTone);
+        state.set_llm_fix(
+            "all good here".to_owned(),
+            Task::MyTone,
+            "Everything is fine.".to_owned(),
+        );
+        let delays: Vec<_> = (0..12)
+            .map(|_| paint_frame(&mut state, &context, 0, Vec::new()))
+            .collect();
+        assert_eq!(delays[11], Duration::MAX);
+    }
+
+    #[test]
+    fn escape_closes_the_selection_card_until_the_selection_changes() {
+        let mut state = state(Vec::new());
+        state.set_selection(selection("all good here", Rc::default()));
+        state.set_llm_fix(
+            "all good here".to_owned(),
+            Task::Proofread,
+            "all good here".to_owned(),
+        );
+        assert_eq!(state.selection_review(), Some(SelectionReview::Unchanged));
+
+        assert!(state.run_shortcut(ShortcutAction::CancelAll, None));
+        assert_eq!(state.selection_review(), None);
+        assert!(!state.set_selection(selection("all good here", Rc::default())));
+        assert_eq!(state.selection_review(), None);
+
+        // Selecting something else and coming back starts over.
+        state.set_selection(None);
+        state.set_selection(selection("all good here", Rc::default()));
+        assert_eq!(state.selection_review(), Some(SelectionReview::Unchanged));
+    }
+
+    #[test]
+    fn preview_is_absent_when_editor_cannot_replace_text() {
+        let mut state = state(two_lints(Rc::default()));
+        state.set_preview_lint(Some(0));
+        assert_eq!(state.fix_all_preview(), None);
+    }
+
+    #[test]
+    fn shortcut_target_prefers_lint_touching_caret() {
+        let lints = two_lints(Rc::default());
+        assert_eq!(target_lint(&lints, None, Some(16), true), Some(1));
+        assert_eq!(target_lint(&lints, None, Some(18), true), Some(1));
+        assert_eq!(target_lint(&lints, None, Some(0), true), Some(0));
+    }
+
+    #[test]
+    fn shortcut_target_falls_back_to_closest_lint_before_caret() {
+        let lints = two_lints(Rc::default());
+        assert_eq!(target_lint(&lints, None, Some(10), true), Some(0));
+        assert_eq!(target_lint(&lints, None, Some(22), true), Some(1));
+    }
+
+    #[test]
+    fn shortcut_target_without_caret_is_last_lint_and_popup_wins() {
+        let lints = two_lints(Rc::default());
+        assert_eq!(target_lint(&lints, None, None, true), Some(1));
+        assert_eq!(target_lint(&lints, Some(0), Some(22), true), Some(0));
+    }
+
+    #[test]
+    fn shortcut_target_skips_lints_without_suggestions_only_when_applying() {
+        let mut lints = two_lints(Rc::default());
+        lints[1].lint.suggestions.clear();
+        assert_eq!(target_lint(&lints, None, Some(18), true), Some(0));
+        assert_eq!(target_lint(&lints, None, Some(18), false), Some(1));
+    }
+
+    #[test]
+    fn utf16_offsets_convert_to_char_offsets() {
+        // "😀" is one char but two UTF-16 units.
+        assert_eq!(utf16_to_char_offset("😀 teh", 3), 2);
+        assert_eq!(utf16_to_char_offset("abc", 99), 3);
+    }
+
+    #[test]
+    fn apply_shortcut_applies_first_suggestion_and_closes_popup() {
+        let applied = Rc::new(Cell::new(None));
+        let mut state = state(two_lints(applied.clone()));
+        state.set_highlighted_lint(Some(0));
+
+        assert!(state.run_shortcut(ShortcutAction::ApplyFirst, Some(18)));
+        assert_eq!(applied.get(), Some(0));
+        assert_eq!(state.highlighted_lint, None);
+    }
+
+    #[test]
+    fn dismiss_shortcut_ignores_lint_at_caret() {
+        let ignored = Rc::new(Cell::new(None));
+        let ignored_in_callback = ignored.clone();
+        let mut state = RenderState::new(
+            two_lints(Rc::default()),
+            Box::new(move |lint: &Lint, _: &Document| {
+                ignored_in_callback.set(Some(lint.span.start))
+            }),
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+        );
+
+        assert!(state.run_shortcut(ShortcutAction::Dismiss, Some(17)));
+        assert_eq!(ignored.get(), Some(15));
+    }
+
+    #[test]
+    fn shortcut_with_no_lint_before_caret_does_nothing() {
+        let applied = Rc::new(Cell::new(None));
+        let mut lints = two_lints(applied.clone());
+        lints.remove(0);
+        let mut state = state(lints);
+
+        assert!(!state.run_shortcut(ShortcutAction::ApplyFirst, Some(5)));
+        assert_eq!(applied.get(), None);
     }
 }

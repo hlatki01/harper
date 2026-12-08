@@ -6,6 +6,8 @@ use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use harper_core::linting::{Lint, LintKind, Suggestion};
 
 use super::super::fonts;
+use super::super::llm::Task;
+use super::SelectionReview;
 use super::lint_kind_color32;
 use super::popup_layout::{PopupLayout, popup_layout};
 use crate::rect::Rect;
@@ -189,6 +191,181 @@ pub fn render_lint_card(
             flyout: flyout_action.response.rect,
         },
     )
+}
+
+const FIX_ALL_WIDTH: f32 = 380.0;
+const FIX_ALL_MAX_HEIGHT: f32 = 260.0;
+const FIX_ALL_GAP: f32 = 6.0;
+
+/// Renders a "corrected text" card beside a lint or the start of a selection.
+///
+/// Tab applies the text and Esc closes the card. With a `button`, the card also takes clicks.
+/// It opens above the anchor, so it does not cover what is typed next, or below it when the anchor
+/// sits high in the window. Returns the card's bounds and whether the button was clicked.
+pub fn render_fix_all_card(
+    ui: &mut egui::Ui,
+    lint_rect: &Rect,
+    text: &str,
+    hint: &str,
+    button: Option<&str>,
+) -> (egui::Rect, bool) {
+    let (pivot, y) = fix_all_card_anchor(lint_rect.y as f32, lint_rect.height as f32);
+
+    let card = egui::Area::new(egui::Id::new(("harper-fix-all-card", button.is_some())))
+        .order(egui::Order::Foreground)
+        .pivot(pivot)
+        .fixed_pos(egui::pos2(lint_rect.x as f32, y))
+        .interactable(button.is_some())
+        .show(ui.ctx(), |ui| {
+            card_frame()
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_max_width(FIX_ALL_WIDTH);
+                    egui::ScrollArea::vertical()
+                        .id_salt("harper-fix-all-scroll")
+                        .max_height(FIX_ALL_MAX_HEIGHT)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text).size(13.0).color(TEXT_COLOR),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(hint)
+                                .size(11.0)
+                                .color(SUBTLE_TEXT_COLOR),
+                        );
+                        button.is_some_and(|label| {
+                            flyout_button(
+                                ui,
+                                ButtonContent::Text(label),
+                                BUTTON_BACKGROUND,
+                                "Rewrite the selection in the tone from Settings",
+                            )
+                            .clicked()
+                        })
+                    })
+                    .inner
+                })
+                .inner
+        });
+    (card.response.rect, card.inner)
+}
+
+const REWRITE_MODAL_WIDTH: f32 = 520.0;
+const REWRITE_TEXT_MAX_HEIGHT: f32 = 180.0;
+
+/// What the user picked in the rewrite modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RewriteAction {
+    /// Ask the LLM for this rewrite; for the one on screen, that is another version.
+    Rewrite(Task),
+    /// Put the rewrite in place of the selection.
+    Accept,
+}
+
+/// Renders the rewrite of a selection in the middle of the window: the text before and after,
+/// with a button per kind of rewrite and one to accept. `task` is the rewrite on screen. Esc
+/// closes it. Returns the modal's bounds and the button that was clicked, if any.
+pub fn render_rewrite_modal(
+    ui: &mut egui::Ui,
+    before: &str,
+    review: &SelectionReview,
+    task: Task,
+) -> (egui::Rect, Option<RewriteAction>) {
+    let after = match review {
+        SelectionReview::Pending => "Rewriting…",
+        SelectionReview::Unchanged => "No rewrite available for this text.",
+        SelectionReview::Suggestion(text) => text,
+    };
+
+    let modal = egui::Area::new(egui::Id::new("harper-rewrite-modal"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            card_frame()
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(REWRITE_MODAL_WIDTH);
+                    for (title, text, color) in [
+                        ("Before", before, MUTED_TEXT_COLOR),
+                        ("After", after, TEXT_COLOR),
+                    ] {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(11.0)
+                                .color(SUBTLE_TEXT_COLOR),
+                        );
+                        egui::ScrollArea::vertical()
+                            .id_salt(title)
+                            .max_height(REWRITE_TEXT_MAX_HEIGHT)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(text).size(13.0).color(color),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        ui.add_space(10.0);
+                    }
+
+                    let mut action = None;
+                    ui.horizontal(|ui| {
+                        for (option, label) in Task::REWRITES {
+                            let tooltip = if option == task {
+                                "Ask for another version"
+                            } else {
+                                "Rewrite it this way instead"
+                            };
+                            if flyout_button(
+                                ui,
+                                ButtonContent::Text(label),
+                                BUTTON_BACKGROUND,
+                                tooltip,
+                            )
+                            .clicked()
+                            {
+                                action = Some(RewriteAction::Rewrite(option));
+                            }
+                        }
+                        if matches!(review, SelectionReview::Suggestion(_))
+                            && flyout_button(
+                                ui,
+                                ButtonContent::Text("OK"),
+                                BUTTON_BACKGROUND,
+                                "Put this text in place of the selection",
+                            )
+                            .clicked()
+                        {
+                            action = Some(RewriteAction::Accept);
+                        }
+                        ui.label(
+                            egui::RichText::new("Esc to close")
+                                .size(11.0)
+                                .color(SUBTLE_TEXT_COLOR),
+                        );
+                    });
+                    action
+                })
+                .inner
+        });
+    (modal.response.rect, modal.inner)
+}
+
+/// Where the fix-all card attaches: its bottom edge above the lint, or its top edge below the lint
+/// when there is too little room above.
+fn fix_all_card_anchor(lint_y: f32, lint_height: f32) -> (egui::Align2, f32) {
+    let above = lint_y - FIX_ALL_GAP;
+    if above < FIX_ALL_MAX_HEIGHT / 2.0 {
+        (egui::Align2::LEFT_TOP, lint_y + lint_height + FIX_ALL_GAP)
+    } else {
+        (egui::Align2::LEFT_BOTTOM, above)
+    }
 }
 
 /// Renders one floating card at `rect.min`, with content that scrolls when it is taller than
@@ -1016,6 +1193,18 @@ mod tests {
         assert_eq!(
             brightness(egui::Color32::from_rgb(100, 200, 0), 0.5),
             egui::Color32::from_rgb(50, 100, 0)
+        );
+    }
+
+    #[test]
+    fn fix_all_card_opens_above_the_lint_unless_it_sits_at_the_top() {
+        assert_eq!(
+            fix_all_card_anchor(800.0, 20.0),
+            (egui::Align2::LEFT_BOTTOM, 800.0 - FIX_ALL_GAP)
+        );
+        assert_eq!(
+            fix_all_card_anchor(10.0, 20.0),
+            (egui::Align2::LEFT_TOP, 30.0 + FIX_ALL_GAP)
         );
     }
 }

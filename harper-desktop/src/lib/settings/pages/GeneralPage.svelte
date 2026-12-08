@@ -39,6 +39,49 @@ let debounceMsInput = '0';
 let isDebounceLoading = true;
 let isDebounceSaving = false;
 let debounceError = '';
+// Languages besides English: the ones the OS can spell check, and the ones turned on.
+let availableLanguages: string[] = [];
+let languages: string[] = [];
+let isLlmEnabled = false;
+let languagesError = '';
+const languageNames = new Intl.DisplayNames(['en'], { type: 'language' });
+
+function languageName(code: string): string {
+	try {
+		return languageNames.of(code.replace('_', '-')) ?? code;
+	} catch {
+		return code;
+	}
+}
+
+async function loadLanguages() {
+	try {
+		isLlmEnabled = (await Client.getLlmConfig()).enabled;
+		languages = await Client.getLanguages();
+		// English is Harper's own; it is always on.
+		availableLanguages = (await Client.getAvailableLanguages())
+			.filter((code) => !code.startsWith('en'))
+			.sort((a, b) => languageName(a).localeCompare(languageName(b)));
+		languagesError = '';
+	} catch (error) {
+		languagesError = `Unable to load the languages: ${error}`;
+	}
+}
+
+async function toggleLanguage(code: string) {
+	const previous = languages;
+	languages = languages.includes(code)
+		? languages.filter((language) => language !== code)
+		: [...languages, code];
+	languagesError = '';
+
+	try {
+		await Client.setLanguages(languages);
+	} catch (error) {
+		languages = previous;
+		languagesError = `Unable to save the languages: ${error}`;
+	}
+}
 
 onMount(() => {
 	void loadDialect();
@@ -46,8 +89,11 @@ onMount(() => {
 	void loadAutoUpdate();
 	void loadUpdateVersions();
 	void loadDebounceMs();
+	void loadLanguages();
 
 	const refreshSettings = () => {
+		void loadLanguages();
+
 		if (!isDialectSaving) {
 			void loadDialect();
 		}
@@ -410,6 +456,36 @@ function settingsValueToDialect(value: string): Dialect {
             <p class="result-summary">{dialectError}</p>
           {:else if isDialectSaving}
             <p class="result-summary">Saving dialect...</p>
+          {/if}
+          {#if availableLanguages.length > 0}
+            <p class="section-copy">
+              Other languages need the LLM: Harper's own rules are English. In a sentence written
+              in a language turned on here, your Mac's spell checker underlines the misspelled
+              words and the LLM corrects the text in that language. Each sentence is checked in
+              its own language.
+            </p>
+            {#if !isLlmEnabled}
+              <p class="result-summary">
+                Turn on the LLM under "Fix with LLM" to check other languages.
+              </p>
+            {/if}
+            {#each availableLanguages as code (code)}
+              <SettingRow>
+                <strong>{languageName(code)}</strong>
+                <Checkbox
+                  slot="control"
+                  appearance="settings"
+                  checked={isLlmEnabled && languages.includes(code)}
+                  disabled={!isLlmEnabled}
+                  on:click={() => toggleLanguage(code)}
+                >
+                  {#if isLlmEnabled && languages.includes(code)}<CheckIcon className="control-icon" />{/if}
+                </Checkbox>
+              </SettingRow>
+            {/each}
+            {#if languagesError}
+              <p class="result-summary">{languagesError}</p>
+            {/if}
           {/if}
         </div>
 

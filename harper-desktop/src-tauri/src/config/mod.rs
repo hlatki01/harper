@@ -27,6 +27,30 @@ pub enum OnboardingState {
     Complete,
 }
 
+/// The optional local LLM (served by Ollama) that corrects a whole text at once.
+///
+/// Off by default. When on, texts with lints are sent to `url`, which should stay on this machine.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub model: String,
+    /// Optional style the corrected text should follow, e.g. "friendly and concise".
+    pub instructions: String,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: "http://127.0.0.1:11434".to_owned(),
+            model: "gemma3:4b".to_owned(),
+            instructions: String::new(),
+        }
+    }
+}
+
 /// User-controlled app state needed by Tauri commands and the highlighter process.
 pub struct Config {
     pub weirpacks: Vec<InstalledWeirpack>,
@@ -44,9 +68,21 @@ pub struct Config {
     /// Failed attempts also count toward the automatic 24-hour interval.
     pub last_update_check: Option<u64>,
     pub highlighter_service_enabled: bool,
+    pub llm: LlmConfig,
+    /// Languages besides English whose spelling the operating system checks, such as `pt_BR`.
+    pub languages: Vec<String>,
 }
 
 impl Config {
+    /// The languages checked besides English. They depend on the LLM, so there are none without it.
+    pub fn active_languages(&self) -> &[String] {
+        if self.llm.enabled {
+            &self.languages
+        } else {
+            &[]
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             weirpacks: Vec::new(),
@@ -61,7 +97,14 @@ impl Config {
             auto_update: true,
             last_update_check: None,
             highlighter_service_enabled: true,
+            llm: LlmConfig::default(),
+            languages: Self::default_languages(),
         }
+    }
+
+    /// This fork's owner writes in Portuguese and Spanish too.
+    fn default_languages() -> Vec<String> {
+        vec!["pt_BR".to_owned(), "es".to_owned()]
     }
 
     fn detect_system_dialect() -> Dialect {
@@ -241,6 +284,10 @@ impl Config {
 
     #[allow(dead_code)]
     fn folder_path() -> Option<PathBuf> {
+        // Tests save configs too; they must never overwrite the user's real settings.
+        #[cfg(test)]
+        return Some(std::env::temp_dir().join("harper-desktop"));
+        #[cfg(not(test))]
         dirs::config_dir().map(|path| path.join("harper-desktop"))
     }
 
@@ -268,6 +315,8 @@ impl Config {
             "auto_update": self.auto_update,
             "last_update_check": self.last_update_check,
             "highlighter_service_enabled": self.highlighter_service_enabled,
+            "llm": &self.llm,
+            "languages": &self.languages,
         }))
     }
 
@@ -308,6 +357,9 @@ impl Config {
                 "highlighter_service_enabled",
             )?
             .unwrap_or(true),
+            llm: deserialize_optional_field(object, "llm")?.unwrap_or_default(),
+            languages: deserialize_optional_field(object, "languages")?
+                .unwrap_or_else(Self::default_languages),
         })
     }
 }
@@ -352,6 +404,16 @@ impl Default for Config {
 mod tests {
     use super::{Config, Integration, OnboardingState};
     use harper_core::DictWordMetadata;
+
+    #[test]
+    fn other_languages_are_only_active_with_the_llm() {
+        let mut config = Config::default();
+        config.languages = vec!["pt_BR".to_owned()];
+        config.llm.enabled = false;
+        assert!(config.active_languages().is_empty());
+        config.llm.enabled = true;
+        assert_eq!(config.active_languages(), ["pt_BR"]);
+    }
 
     #[test]
     fn onboarding_states_round_trip_as_strings() {

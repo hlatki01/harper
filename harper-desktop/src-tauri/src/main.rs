@@ -11,11 +11,11 @@ use self::highlighter_service::HighlighterService;
 use self::tray::set_up_tray_menu;
 use crate::args::{Args, Command};
 use crate::communication::{Client, ProtocolError};
-use crate::config::{Config, Integration, OnboardingState};
+use crate::config::{Config, Integration, LlmConfig, OnboardingState};
 use crate::debounce::{DebounceState, DebounceStatus};
 use clap::Parser;
 use harper_core::{
-    DictWordMetadata, Document, IgnoredLints,
+    DictWordMetadata, Document, IgnoredLints, Span,
     linting::{Lint, LintGroup},
     spell::MergedDictionary,
 };
@@ -51,6 +51,7 @@ pub mod highlighter_service;
 pub mod lint_kind_color;
 mod os_broker;
 pub mod rect;
+mod spelling;
 
 #[cfg(target_os = "macos")]
 mod mac_broker;
@@ -122,6 +123,8 @@ pub fn main() {
     match args.command {
         Some(Command::Highlighter { no_parent }) => run_highlighter(!no_parent),
         Some(Command::PopupDebug) => popup_debug(),
+        #[cfg(target_os = "macos")]
+        Some(Command::AxProbe { pid, replace_with }) => mac_broker::ax_probe(pid, replace_with),
         None => run_tauri(),
     }
 }
@@ -277,6 +280,8 @@ pub fn run_highlighter(has_parent: bool) {
         auto_enable_new_apps: startup_config.auto_enable_new_apps,
     }));
     let debounce_ms = Rc::new(RefCell::new(startup_config.debounce_ms));
+    let llm_config = Rc::new(RefCell::new(startup_config.llm.clone()));
+    let refresh_llm = llm_config.clone();
     let linter = Rc::new(RefCell::new(startup_linter));
     let config_snapshot = Rc::new(RefCell::new(startup_config));
 
@@ -306,6 +311,8 @@ pub fn run_highlighter(has_parent: bool) {
     let lint_dictionary = dictionary.clone();
     let lint_debounce_ms = debounce_ms.clone();
     let lint_debounce_state = Rc::new(RefCell::new(DebounceState::default()));
+    let lint_snapshot = config_snapshot.clone();
+    let mut speller = spelling::OsSpeller::default();
 
     let ignore_client = client.clone();
     let ignore_runtime = sync_runtime.clone();
@@ -347,8 +354,26 @@ pub fn run_highlighter(has_parent: bool) {
         let doc = Document::new_markdown_default(text, &*dictionary);
         let mut organized_lints = lint_linter.borrow_mut().organized_lints(&doc);
 
+        spelling::lint_other_languages(
+            &doc,
+            &**dictionary,
+            lint_snapshot.borrow().active_languages(),
+            &mut speller,
+            &mut organized_lints,
+        );
+        // Without Harper's spell check, the only lints under its name are the ones just added.
+        if !lint_linter.borrow().config.is_rule_enabled("SpellCheck") {
+            organized_lints.remove("SpellCheck");
+        }
+        let mentions = mention_spans(text);
+
         for lints in organized_lints.values_mut() {
             lint_ignored_lints.borrow().remove_ignored(lints, &doc);
+            lints.retain(|lint| {
+                !mentions
+                    .iter()
+                    .any(|mention| mention.overlaps_with(lint.span))
+            });
         }
 
         debounce_state.store_lints(text, debounce_ms, &organized_lints);
@@ -436,6 +461,7 @@ pub fn run_highlighter(has_parent: bool) {
                     &refresh_dictionary,
                     &refresh_integrations,
                     &refresh_debounce_ms,
+                    &refresh_llm,
                     &refresh_linter,
                 ) {
                     *refresh_debounce_state.borrow_mut() = DebounceState::default();
@@ -457,6 +483,7 @@ pub fn run_highlighter(has_parent: bool) {
         refresh_config,
         open_settings,
     )
+    .map(|highlighter| highlighter.with_llm_config(llm_config))
     .and_then(Highlighter::run_window_for_each_monitor)
     {
         eprintln!("failed to run highlighter: {error}");
@@ -474,6 +501,44 @@ struct IntegrationState {
 /// automatic enablement on reach `resolve`, which persists registration in the parent process.
 /// Harper itself is excluded from discovery, but explicitly configured entries are respected.
 /// Standalone callers can approve registration locally without IPC.
+/// Where the @mentions are: the @word plus the capitalized words right after it, because chat
+/// apps show a mention as "@First Last". Lints there would "fix" people's names.
+fn mention_spans(text: &str) -> Vec<Span<char>> {
+    let chars: Vec<char> = text.chars().collect();
+    let word_end = |from: usize| {
+        from + chars[from..]
+            .iter()
+            .take_while(|c| !c.is_whitespace())
+            .count()
+    };
+    let mut spans = Vec::new();
+    let mut index = 0;
+
+    while index < chars.len() {
+        let starts_mention =
+            chars[index] == '@' && (index == 0 || !chars[index - 1].is_alphanumeric());
+        let mut end = word_end(index);
+
+        if !starts_mention || end == index + 1 {
+            index += 1;
+            continue;
+        }
+
+        // A word ending in punctuation ("@maria,") closes the name.
+        while chars[end - 1].is_alphanumeric()
+            && chars.get(end) == Some(&' ')
+            && chars.get(end + 1).is_some_and(|c| c.is_uppercase())
+        {
+            end = word_end(end + 1);
+        }
+
+        spans.push(Span::new(index, end));
+        index = end;
+    }
+
+    spans
+}
+
 fn integration_callback(
     state: Arc<StdMutex<IntegrationState>>,
     mut resolve: impl FnMut(&str) -> bool + Send + Sync + 'static,
@@ -515,6 +580,8 @@ fn fetch_highlighter_config(
         let integrations = client.get_integrations().await?;
         let auto_enable_new_apps = client.get_auto_enable_new_apps().await?;
         let debounce_ms = client.get_debounce_ms().await?;
+        let llm = client.get_llm_config().await?;
+        let languages = client.get_languages().await?;
 
         Ok(Config {
             weirpacks: client.get_weirpacks().await?,
@@ -529,6 +596,8 @@ fn fetch_highlighter_config(
             auto_update: true,
             last_update_check: None,
             highlighter_service_enabled: true,
+            llm,
+            languages,
         })
     })
 }
@@ -541,6 +610,7 @@ fn apply_highlighter_config(
     dictionary: &Rc<RefCell<Arc<MergedDictionary>>>,
     integrations: &Arc<StdMutex<IntegrationState>>,
     debounce_ms: &Rc<RefCell<u64>>,
+    llm: &Rc<RefCell<LlmConfig>>,
     linter: &Rc<RefCell<LintGroup>>,
 ) -> bool {
     let changed = {
@@ -549,6 +619,7 @@ fn apply_highlighter_config(
             || config.dialect != previous.dialect
             || config.lint_config != previous.lint_config
             || config.weirpacks != previous.weirpacks
+            || config.active_languages() != previous.active_languages()
     };
     if changed {
         *linter.borrow_mut() = config.create_linter();
@@ -565,6 +636,25 @@ fn apply_highlighter_config(
         Err(error) => eprintln!("failed to update integrations: {error}"),
     }
     *debounce_ms.borrow_mut() = config.debounce_ms;
+    *llm.borrow_mut() = config.llm.clone();
     *snapshot.borrow_mut() = config;
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mention_spans;
+    use harper_core::Span;
+
+    #[test]
+    fn mentions_cover_the_handle_and_the_capitalized_names_after_it() {
+        let spans = |text: &str| mention_spans(text);
+
+        assert_eq!(spans("hey @Lucas Hlatki can you look?"), [Span::new(4, 17)]);
+        assert_eq!(
+            spans("@maria, Thanks! cc @joao"),
+            [Span::new(0, 7), Span::new(19, 24)]
+        );
+        assert_eq!(spans("mail me@example.com or meet @ Home"), []);
+    }
 }

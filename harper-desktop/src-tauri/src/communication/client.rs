@@ -10,6 +10,7 @@ use tokio::{
 use super::error::ProtocolError;
 use super::framing::write_message;
 use super::message::{Request, Response};
+use crate::config::LlmConfig;
 
 /// Highlighter-side protocol endpoint for requesting state from the Tauri server over async I/O.
 pub struct Client<R, W> {
@@ -86,6 +87,24 @@ where
             Response::GetDebounceMs { debounce_ms } => Ok(debounce_ms),
             _ => Err(ProtocolError::UnexpectedResponse {
                 expected: "GetDebounceMs",
+            }),
+        }
+    }
+
+    pub async fn get_languages(&mut self) -> Result<Vec<String>, ProtocolError> {
+        match self.send_request(Request::GetLanguages).await? {
+            Response::GetLanguages { languages } => Ok(languages),
+            _ => Err(ProtocolError::UnexpectedResponse {
+                expected: "GetLanguages",
+            }),
+        }
+    }
+
+    pub async fn get_llm_config(&mut self) -> Result<LlmConfig, ProtocolError> {
+        match self.send_request(Request::GetLlmConfig).await? {
+            Response::GetLlmConfig { llm } => Ok(llm),
+            _ => Err(ProtocolError::UnexpectedResponse {
+                expected: "GetLlmConfig",
             }),
         }
     }

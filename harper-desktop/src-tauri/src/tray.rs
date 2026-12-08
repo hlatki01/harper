@@ -68,6 +68,10 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
 
             let is_running = {
                 let highlighter_service: State<HighlighterService> = app.state();
+                // This loop already watches the service, so it also brings back one that died.
+                let _ = highlighter_service
+                    .revive()
+                    .inspect_err(|err| error!("Could not restart the highlighter: {err}"));
                 highlighter_service.is_running()
             };
 

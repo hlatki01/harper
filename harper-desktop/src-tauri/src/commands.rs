@@ -1,7 +1,7 @@
 //! This module centralizes all the Rust commands to be made available to the JavaScript
 //! environment. Use [`application_message_handler`] to load them into the Tauri runtime.
 
-use crate::config::{Config, InstalledWeirpack, OnboardingState};
+use crate::config::{Config, InstalledWeirpack, LlmConfig, OnboardingState};
 use crate::desktop_updater::{DesktopUpdater, UpdateResult};
 use crate::highlighter_service::HighlighterService;
 use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker};
@@ -27,6 +27,11 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         get_dialect,
         get_debounce_ms,
         set_debounce_ms,
+        get_llm_config,
+        set_llm_config,
+        get_languages,
+        set_languages,
+        get_available_languages,
         get_auto_update,
         set_auto_update,
         get_current_version,
@@ -166,6 +171,52 @@ async fn get_dialect(config: State<'_, Arc<Mutex<Config>>>) -> Result<Dialect, S
 #[tauri::command]
 async fn get_debounce_ms(config: State<'_, Arc<Mutex<Config>>>) -> Result<u64, String> {
     Ok(config.lock().await.debounce_ms)
+}
+
+#[tauri::command]
+async fn get_llm_config(config: State<'_, Arc<Mutex<Config>>>) -> Result<LlmConfig, String> {
+    Ok(config.lock().await.llm.clone())
+}
+
+#[tauri::command]
+async fn set_llm_config(
+    llm_config: LlmConfig,
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<(), String> {
+    let mut config = config.lock().await;
+    config.llm = llm_config;
+    config
+        .save_to_system()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_languages(config: State<'_, Arc<Mutex<Config>>>) -> Result<Vec<String>, String> {
+    Ok(config.lock().await.languages.clone())
+}
+
+#[tauri::command]
+async fn set_languages(
+    languages: Vec<String>,
+    config: State<'_, Arc<Mutex<Config>>>,
+) -> Result<(), String> {
+    let mut config = config.lock().await;
+    config.languages = languages;
+    config
+        .save_to_system()
+        .await
+        .map_err(|error| error.to_string())?;
+
+    Ok(())
+}
+
+/// The languages the operating system can spell check, English included.
+#[tauri::command]
+fn get_available_languages() -> Vec<String> {
+    crate::spelling::available_languages()
 }
 
 #[tauri::command]
