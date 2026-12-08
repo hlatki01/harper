@@ -3,7 +3,7 @@ import { Checkbox, CheckIcon, Input, SettingRow } from 'components';
 import { onMount } from 'svelte';
 import { Client, type LlmConfig } from '$lib/client';
 
-let llm: LlmConfig = { enabled: false, url: '', model: '', instructions: '' };
+let llm: LlmConfig = { enabled: false, learn_style: false, url: '', model: '', instructions: '' };
 // Text fields edit these copies; a change saves them into `llm`.
 let model = '';
 let url = '';
@@ -104,6 +104,23 @@ async function save(next: LlmConfig) {
             "Rewrite". With Tone empty, the rewrite is "clear and natural". The rewrite can also
             be made shorter or less technical.
           </p>
+          <SettingRow top>
+            <strong>Learn my writing style</strong>
+            <p>
+              Keeps the last 30 messages you wrote, on this computer only. When you click "Rewrite",
+              "My tone" shows the LLM the ones closest to your text, in the same language, as
+              examples of your voice. Turn this off to delete them.
+            </p>
+            <Checkbox
+              slot="control"
+              appearance="settings"
+              checked={llm.learn_style}
+              disabled={isLoading || !llm.enabled}
+              on:click={() => save({ ...llm, learn_style: !llm.learn_style })}
+            >
+              {#if llm.learn_style}<CheckIcon className="control-icon" />{/if}
+            </Checkbox>
+          </SettingRow>
           {#if status}
             <p class="result-summary">{status}</p>
           {/if}

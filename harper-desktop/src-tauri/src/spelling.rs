@@ -26,9 +26,11 @@ pub trait Speller {
 ///
 /// A sentence belongs to the language that leaves the fewest words unknown, and English wins a
 /// tie. English words are never unknown, so "deploy" in a Portuguese sentence is not a mistake.
+/// Neither is a word of `user_words`, the ones the user added to `dictionary`.
 pub fn lint_other_languages(
     doc: &Document,
     dictionary: &impl Dictionary,
+    user_words: &impl Dictionary,
     languages: &[String],
     speller: &mut impl Speller,
     lints: &mut BTreeMap<String, Vec<Lint>>,
@@ -69,10 +71,11 @@ pub fn lint_other_languages(
             |word: &str| -> String { word.to_lowercase().chars().map(unaccented).collect() };
         let misses_accent = |span: &Span<char>| {
             let word = span.get_content_string(source);
-            speller
-                .guesses(&word, language)
-                .iter()
-                .any(|guess| *guess != word && plain(guess) == plain(&word))
+            !user_words.contains_word(span.get_content(source))
+                && speller
+                    .guesses(&word, language)
+                    .iter()
+                    .any(|guess| *guess != word && plain(guess) == plain(&word))
         };
         let mut flagged: Vec<Span<char>> = english.into_iter().filter(misses_accent).collect();
         flagged.extend(unknown);
@@ -246,8 +249,9 @@ mod os {
 mod tests {
     use super::*;
     use harper_core::Dialect;
+    use harper_core::DictWordMetadata;
     use harper_core::linting::LintGroup;
-    use harper_core::spell::FstDictionary;
+    use harper_core::spell::{FstDictionary, MutableDictionary};
 
     /// Knows a few Portuguese and Spanish words; any other word is misspelled.
     struct FakeSpeller;
@@ -287,7 +291,14 @@ mod tests {
             LintGroup::new_curated(dict.clone(), Dialect::American).organized_lints(&doc);
         let languages = ["pt_BR".to_owned(), "es".to_owned()];
 
-        lint_other_languages(&doc, &dict, &languages, speller, &mut lints);
+        lint_other_languages(
+            &doc,
+            &dict,
+            &MutableDictionary::new(),
+            &languages,
+            speller,
+            &mut lints,
+        );
 
         let mut spans: Vec<_> = lints.values().flatten().map(|lint| lint.span).collect();
         spans.sort_by_key(|span| span.start);
@@ -295,6 +306,43 @@ mod tests {
             .iter()
             .map(|span| span.get_content_string(doc.get_source()))
             .collect()
+    }
+
+    /// Like `FakeSpeller`, but its guess for "manana" adds the accent.
+    struct AccentSpeller;
+
+    impl Speller for AccentSpeller {
+        fn misspelled(&mut self, text: &str, language: &str) -> Vec<Span<char>> {
+            FakeSpeller.misspelled(text, language)
+        }
+
+        fn guesses(&mut self, _word: &str, _language: &str) -> Vec<String> {
+            vec!["mañana".to_owned()]
+        }
+    }
+
+    #[test]
+    fn a_word_the_user_added_is_never_flagged() {
+        let dict = FstDictionary::curated();
+        let doc = Document::new_markdown_default("Hola equipo, voy manana.", &dict);
+        let languages = ["es".to_owned()];
+        let flagged = |user_words: &MutableDictionary| {
+            let mut lints = BTreeMap::new();
+            lint_other_languages(
+                &doc,
+                &dict,
+                user_words,
+                &languages,
+                &mut AccentSpeller,
+                &mut lints,
+            );
+            lints.values().flatten().count()
+        };
+
+        let mut user_words = MutableDictionary::new();
+        assert_eq!(flagged(&user_words), 1);
+        user_words.append_word_str("manana", DictWordMetadata::default());
+        assert_eq!(flagged(&user_words), 0);
     }
 
     #[test]
@@ -328,6 +376,7 @@ mod tests {
         lint_other_languages(
             &doc,
             &dict,
+            &MutableDictionary::new(),
             &["pt_BR".to_owned()],
             &mut FakeSpeller,
             &mut lints,

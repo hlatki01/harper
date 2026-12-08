@@ -129,6 +129,8 @@ pub enum LintCardAction {
 #[derive(Debug, Clone, Copy)]
 enum Glyph {
     Sliders,
+    // The fork's dictionary button is text; upstream's icon stays so merges apply cleanly.
+    #[allow(dead_code)]
     BookDown,
 }
 
@@ -136,6 +138,7 @@ enum Glyph {
 #[derive(Debug, Clone, Copy)]
 enum ButtonContent<'a> {
     Text(&'a str),
+    #[allow(dead_code)]
     Glyph(Glyph),
 }
 
@@ -707,9 +710,9 @@ fn render_flyout(
                 if is_spelling_kind(lint.lint_kind)
                     && flyout_button(
                         ui,
-                        ButtonContent::Glyph(Glyph::BookDown),
+                        ButtonContent::Text("Add to dictionary"),
                         BUTTON_BACKGROUND,
-                        "Add word to user dictionary",
+                        "This word is right: stop underlining it",
                     )
                     .clicked()
                 {

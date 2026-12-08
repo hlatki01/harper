@@ -184,6 +184,9 @@ async fn set_llm_config(
     config: State<'_, Arc<Mutex<Config>>>,
 ) -> Result<(), String> {
     let mut config = config.lock().await;
+    if !llm_config.learn_style {
+        crate::style::forget();
+    }
     config.llm = llm_config;
     config
         .save_to_system()

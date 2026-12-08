@@ -378,6 +378,8 @@ function dialectToRustDialect(dialect: Dialect): RustDialect {
 
 export type LlmConfig = {
 	enabled: boolean;
+	/** Keep texts the user wrote as examples of their voice for the "My tone" rewrite. */
+	learn_style: boolean;
 	url: string;
 	model: string;
 	instructions: string;

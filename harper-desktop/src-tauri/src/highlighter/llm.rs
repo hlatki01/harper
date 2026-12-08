@@ -25,6 +25,10 @@ only: no tags, no quotes, no comments. If nothing is wrong, reply with the text 
 
 /// The style of a rewrite when the Tone setting is empty.
 const DEFAULT_TONE: &str = "clear and natural";
+/// The style of a rewrite when the Tone setting is empty and there are samples of the user's
+/// writing to imitate.
+const LEARNED_TONE: &str = "the voice of the person who wrote the examples given below, replacing every greeting, \
+     word and phrase that person would not use";
 
 /// What the model is asked to do with a text: proofread it, or rewrite it in one of the styles
 /// offered next to a rewrite.
@@ -78,6 +82,78 @@ fn system_prompt(instructions: &str) -> String {
          bullets, indentation), and a word wrapped in *asterisks*, _underscores_ or ~tildes~ stays \
          wrapped in them. Reply with the rewritten text only: no tags, no quotes, no comments."
     )
+}
+
+/// The words of `text` that are in the user's dictionary, as written in the text.
+fn kept_words<'a>(text: &'a str, dictionary_words: &[String]) -> Vec<&'a str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| {
+            dictionary_words
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(word))
+        })
+        .collect()
+}
+
+/// Puts back the dictionary words of `source` that the model respelled ("Jose" became "José").
+/// Asking the model to keep them did not work: it added the accents anyway.
+fn restore_kept_words(source: &str, fixed: String, dictionary_words: &[String]) -> String {
+    let plain = |word: &str| -> String {
+        word.to_lowercase()
+            .chars()
+            .map(crate::spelling::unaccented)
+            .collect()
+    };
+
+    kept_words(source, dictionary_words)
+        .into_iter()
+        .fold(fixed, |fixed, kept| {
+            let respelled: Vec<String> = fixed
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| {
+                    word.to_lowercase() != kept.to_lowercase() && plain(word) == plain(kept)
+                })
+                .map(str::to_owned)
+                .collect();
+            respelled
+                .iter()
+                .fold(fixed, |fixed, word| fixed.replace(word, kept))
+        })
+}
+
+/// What the system prompt gains from texts the user wrote, so a rewrite sounds like them.
+fn style_prompt(examples: &[String]) -> String {
+    examples.iter().fold(
+        " The examples below are texts this person wrote. Rewrite the text the way they would \
+         have written it: the same greetings, formality, slang, sentence length, capitalization \
+         and punctuation habits as the examples. Take only the voice from the examples, never \
+         their content."
+            .to_owned(),
+        |prompt, example| prompt + &format!(" <example>{example}</example>"),
+    )
+}
+
+/// Whether `answer` took content from an example: three words in a row that an example has and
+/// `source` does not. The model sometimes retells the examples instead of copying their voice.
+fn copies_example(source: &str, answer: &str, examples: &[String]) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let phrases = |text: &str| -> Vec<String> {
+        words(text)
+            .windows(3)
+            .map(|phrase| phrase.join(" "))
+            .collect()
+    };
+    let (source_phrases, answer_phrases) = (phrases(source), phrases(answer));
+
+    examples
+        .iter()
+        .flat_map(|example| phrases(example))
+        .any(|phrase| answer_phrases.contains(&phrase) && !source_phrases.contains(&phrase))
 }
 
 /// A finished request: the text that was sent, what was asked for, and the accepted answer, if
@@ -171,8 +247,25 @@ fn worker(requests: Receiver<(LlmConfig, String, Task)>, results: Sender<LlmResu
     let client = reqwest::Client::new();
 
     for (config, text, task) in requests {
-        let fixed = match runtime.block_on(ask_ollama(&client, &config, &text, task)) {
-            Ok(raw) => accept_llm_fix(&text, &raw, task != Task::Proofread),
+        let examples = if task == Task::MyTone && config.learn_style {
+            crate::style::examples_for(&text)
+        } else {
+            Vec::new()
+        };
+        let fixed = match runtime.block_on(ask_ollama(&client, &config, &text, task, &examples)) {
+            Ok(raw) => {
+                let rewrite = task != Task::Proofread;
+                accept_llm_fix(&text, &raw, rewrite)
+                    .map(|fixed| restore_kept_words(&text, fixed, &config.keep_words))
+                    .filter(|fixed| !copies_example(&text, fixed, &examples))
+                    // A correction keeps every word; a rewrite may drop the sentence one was in.
+                    .filter(|fixed| {
+                        rewrite
+                            || kept_words(&text, &config.keep_words)
+                                .iter()
+                                .all(|word| fixed.to_lowercase().contains(&word.to_lowercase()))
+                    })
+            }
             Err(error) => {
                 eprintln!("LLM correction failed: {error}");
                 None
@@ -189,10 +282,19 @@ async fn ask_ollama(
     config: &LlmConfig,
     text: &str,
     task: Task,
+    examples: &[String],
 ) -> Result<String, Box<dyn std::error::Error>> {
+    let mut system = match task.style(&config.instructions) {
+        // With examples and no Tone setting, the examples are the style.
+        DEFAULT_TONE if !examples.is_empty() => system_prompt(LEARNED_TONE),
+        style => system_prompt(style),
+    };
+    if !examples.is_empty() {
+        system += &style_prompt(examples);
+    }
     let body = serde_json::json!({
         "model": config.model,
-        "system": system_prompt(task.style(&config.instructions)),
+        "system": system,
         "prompt": format!("<text>{text}</text>"),
         "stream": false,
         "keep_alive": "30m",
@@ -527,6 +629,95 @@ mod tests {
             .count();
         println!("accepted {accepted} of 5 rewrites");
         assert!(accepted > 0);
+    }
+
+    #[test]
+    fn an_answer_that_retells_an_example_is_caught() {
+        let source = "Prezados, informo que o deploy de hoje foi concluído com sucesso.";
+        let examples = ["galera o deploy de ontem deu ruim, to vendo aqui e ja aviso".to_owned()];
+        assert!(!copies_example(
+            source,
+            "opa, o deploy de hoje deu certo",
+            &examples
+        ));
+        assert!(copies_example(
+            source,
+            "Prezados, o deploy de hoje deu ruim, to vendo aqui",
+            &examples
+        ));
+    }
+
+    #[test]
+    fn kept_words_are_the_dictionary_words_as_the_text_writes_them() {
+        let dictionary = ["Jose".to_owned(), "Hlatki".to_owned()];
+        assert_eq!(
+            kept_words("falei com o Jose, e o hlatki's PR?", &dictionary),
+            ["Jose", "hlatki"]
+        );
+        assert!(kept_words("nothing here", &dictionary).is_empty());
+
+        // The model's accents come off the dictionary words, and only off them.
+        assert_eq!(
+            restore_kept_words(
+                "falei com o Jose, voces viu?",
+                "Falei com o José, vocês viram?".to_owned(),
+                &dictionary
+            ),
+            "Falei com o Jose, vocês viram?"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a running Ollama with gemma3:4b"]
+    fn ollama_rewrites_in_the_voice_of_the_saved_samples() {
+        crate::style::forget();
+        for sample in [
+            "fala galera, subi o fix do login agora, da uma olhada quando der blz",
+            "opa, a reuniao de amanha caiu pra 15h, qualquer coisa me chama aqui",
+            "galera o deploy de ontem deu ruim, to vendo aqui e ja aviso voces",
+        ] {
+            crate::style::remember(sample);
+        }
+        let text = "Prezados, informo que o deploy de hoje foi concluído com sucesso e que a \
+                    reunião de amanhã está confirmada.";
+        let asking = |learn_style: bool| {
+            let config = LlmConfig {
+                learn_style,
+                ..config(true)
+            };
+            ask_model(&config, text, Task::MyTone)
+        };
+
+        println!("without samples: {:?}", asking(false));
+        // An answer that retells an example is rejected, and the user would click again.
+        let styled = (0..3)
+            .find_map(|_| asking(true))
+            .expect("styled rewrite was rejected three times");
+        println!("with samples:    {styled}");
+        crate::style::forget();
+        // The voice is copied, the content is not.
+        assert!(!styled.contains("Prezados"));
+        assert!(!styled.contains("login") && !styled.contains("15h"));
+    }
+
+    #[test]
+    #[ignore = "needs a running Ollama with gemma3:4b"]
+    fn ollama_keeps_the_words_of_the_user_dictionary() {
+        let text = "falei com o Jose ontem, voces viu o PR do Joao?";
+        let keeping = |keep_words: &[&str]| {
+            let config = LlmConfig {
+                keep_words: keep_words.iter().map(|word| word.to_string()).collect(),
+                ..config(true)
+            };
+            ask_model(&config, text, Task::Proofread)
+        };
+
+        // Without the dictionary the model adds the accents; with it, the names stay.
+        println!("{:?}", keeping(&[]));
+        let fixed = keeping(&["Jose", "Joao"]).expect("model answer was rejected");
+        println!("{fixed}");
+        assert!(fixed.contains("Jose") && fixed.contains("Joao"));
+        assert!(fixed.to_lowercase().contains("vocês"));
     }
 
     #[test]

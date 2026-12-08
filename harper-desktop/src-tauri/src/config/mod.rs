@@ -8,7 +8,7 @@ pub use error::Error;
 use harper_core::{
     Dialect, IgnoredLints,
     linting::{FlatConfig, LintGroup},
-    spell::{FstDictionary, MergedDictionary, MutableDictionary},
+    spell::{Dictionary, FstDictionary, MergedDictionary, MutableDictionary},
 };
 use harper_dictionary_wordlist::{load_dict, save_dict};
 pub use integration::Integration;
@@ -38,6 +38,13 @@ pub struct LlmConfig {
     pub model: String,
     /// Optional style the corrected text should follow, e.g. "friendly and concise".
     pub instructions: String,
+    /// The words of the user's dictionary, which the model must keep as written. The highlighter
+    /// fills them in from the dictionary; they are not part of the saved setting.
+    #[serde(skip)]
+    pub keep_words: Vec<String>,
+    /// Keep texts the user wrote, and show the closest ones to the model as examples of their
+    /// voice when it rewrites in their tone.
+    pub learn_style: bool,
 }
 
 impl Default for LlmConfig {
@@ -47,6 +54,8 @@ impl Default for LlmConfig {
             url: "http://127.0.0.1:11434".to_owned(),
             model: "gemma3:4b".to_owned(),
             instructions: String::new(),
+            keep_words: Vec::new(),
+            learn_style: false,
         }
     }
 }
@@ -74,6 +83,18 @@ pub struct Config {
 }
 
 impl Config {
+    /// The LLM settings, with the user's dictionary as the words the model must keep.
+    pub fn llm_with_dictionary(&self) -> LlmConfig {
+        LlmConfig {
+            keep_words: self
+                .mutable_dictionary
+                .words_iter()
+                .map(|word| word.iter().collect())
+                .collect(),
+            ..self.llm.clone()
+        }
+    }
+
     /// The languages checked besides English. They depend on the LLM, so there are none without it.
     pub fn active_languages(&self) -> &[String] {
         if self.llm.enabled {
@@ -282,8 +303,7 @@ impl Config {
         result
     }
 
-    #[allow(dead_code)]
-    fn folder_path() -> Option<PathBuf> {
+    pub fn folder_path() -> Option<PathBuf> {
         // Tests save configs too; they must never overwrite the user's real settings.
         #[cfg(test)]
         return Some(std::env::temp_dir().join("harper-desktop"));

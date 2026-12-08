@@ -52,6 +52,7 @@ pub mod lint_kind_color;
 mod os_broker;
 pub mod rect;
 mod spelling;
+mod style;
 
 #[cfg(target_os = "macos")]
 mod mac_broker;
@@ -280,7 +281,7 @@ pub fn run_highlighter(has_parent: bool) {
         auto_enable_new_apps: startup_config.auto_enable_new_apps,
     }));
     let debounce_ms = Rc::new(RefCell::new(startup_config.debounce_ms));
-    let llm_config = Rc::new(RefCell::new(startup_config.llm.clone()));
+    let llm_config = Rc::new(RefCell::new(startup_config.llm_with_dictionary()));
     let refresh_llm = llm_config.clone();
     let linter = Rc::new(RefCell::new(startup_linter));
     let config_snapshot = Rc::new(RefCell::new(startup_config));
@@ -341,7 +342,15 @@ pub fn run_highlighter(has_parent: bool) {
     let refresh_debounce_ms = debounce_ms.clone();
     let refresh_linter = linter.clone();
 
+    let mut style_learner = style::Learner::default();
     let lint_text = move |text: &str| {
+        if let Some(sample) = style_learner.observe(text) {
+            let llm = &lint_snapshot.borrow().llm;
+            if llm.enabled && llm.learn_style {
+                style::remember(sample);
+            }
+        }
+
         let debounce_ms = *lint_debounce_ms.borrow();
         let mut debounce_state = lint_debounce_state.borrow_mut();
 
@@ -357,6 +366,7 @@ pub fn run_highlighter(has_parent: bool) {
         spelling::lint_other_languages(
             &doc,
             &**dictionary,
+            &lint_snapshot.borrow().mutable_dictionary,
             lint_snapshot.borrow().active_languages(),
             &mut speller,
             &mut organized_lints,
@@ -636,7 +646,7 @@ fn apply_highlighter_config(
         Err(error) => eprintln!("failed to update integrations: {error}"),
     }
     *debounce_ms.borrow_mut() = config.debounce_ms;
-    *llm.borrow_mut() = config.llm.clone();
+    *llm.borrow_mut() = config.llm_with_dictionary();
     *snapshot.borrow_mut() = config;
     changed
 }
