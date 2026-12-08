@@ -11,7 +11,11 @@ use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::Mutex;
 
-const LATEST_VERSION_URL: &str = "https://writewithharper.com/latestversion";
+/// A fork publishes its own releases, so it sets `HARPER_DESKTOP_LATEST_VERSION_URL` at compile time.
+const LATEST_VERSION_URL: &str = match option_env!("HARPER_DESKTOP_LATEST_VERSION_URL") {
+    Some(url) => url,
+    None => "https://writewithharper.com/latestversion",
+};
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

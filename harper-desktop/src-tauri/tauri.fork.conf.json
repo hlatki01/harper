@@ -1,12 +1,19 @@
 {
 	"productName": "Harper Fork",
+	"version": "3.3.0-fork.1",
 	"identifier": "dev.hlatki01.harper-fork",
 	"bundle": {
-		"createUpdaterArtifacts": false
+		"createUpdaterArtifacts": false,
+		"macOS": {
+			"hardenedRuntime": false
+		}
 	},
 	"plugins": {
 		"updater": {
-			"endpoints": ["https://127.0.0.1:9/updates-disabled-in-fork"]
+			"pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEVBRUM5MTMzQjYwMjYwMjcKUldRbllBSzJNNUhzNnJlNnNtUDdITFJQTzFOZE9zVWxlSkFqTGMwNU9pNWVjV0dkY2phaUhER1cK",
+			"endpoints": [
+				"https://github.com/hlatki01/harper/releases/latest/download/latest.json"
+			]
 		}
 	}
 }
