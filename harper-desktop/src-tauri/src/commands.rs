@@ -31,6 +31,8 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         set_llm_config,
         has_claude_api_key,
         has_claude_cli,
+        get_learned,
+        forget_learned,
         set_claude_api_key,
         get_languages,
         set_languages,
@@ -203,6 +205,22 @@ async fn set_llm_config(
 #[tauri::command]
 async fn has_claude_api_key() -> bool {
     crate::secret::claude_api_key().is_some()
+}
+
+/// What the settings show as learned: the accepted corrections, and the writing samples by
+/// language.
+#[tauri::command]
+async fn get_learned() -> (
+    crate::learned::Learned,
+    std::collections::BTreeMap<String, Vec<String>>,
+) {
+    (crate::learned::load(), crate::style::load())
+}
+
+/// Deletes the count of accepted corrections. The writing samples have their own setting.
+#[tauri::command]
+async fn forget_learned() {
+    crate::learned::forget();
 }
 
 /// Whether the Claude Code CLI is installed where Harper looks for it.

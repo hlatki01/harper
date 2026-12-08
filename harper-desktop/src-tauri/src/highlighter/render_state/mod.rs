@@ -337,9 +337,37 @@ impl RenderState {
             return false;
         };
         if let Some(mut selection) = self.selection.take() {
+            if self.selection_task(&selection.text) == Task::Proofread {
+                crate::learned::record(&selection.text, &text);
+            }
             selection.replace(text);
         }
         true
+    }
+
+    /// Applies a suggestion to the lint at `index`, and counts it as an accepted correction.
+    fn apply_lint_suggestion(&mut self, index: usize, suggestion: Suggestion) {
+        let Some(actionable_lint) = self
+            .last_lints
+            .as_mut()
+            .and_then(|lints| lints.get_mut(index))
+        else {
+            return;
+        };
+        let source: Vec<char> = actionable_lint.source_text.chars().collect();
+        let wrong: String = actionable_lint
+            .lint
+            .span
+            .try_get_content(&source)
+            .unwrap_or_default()
+            .iter()
+            .collect();
+        let right = match &suggestion {
+            Suggestion::ReplaceWith(replacement) => replacement.iter().collect(),
+            _ => String::new(),
+        };
+        crate::learned::record(&wrong, &right);
+        actionable_lint.apply_suggestion(suggestion);
     }
 
     /// Whether Tab has a text to put in place.
@@ -431,6 +459,7 @@ impl RenderState {
             .as_mut()
             .and_then(|lints| lints.get_mut(preview.lint))
         {
+            crate::learned::record(&actionable_lint.source_text, &preview.text);
             actionable_lint.replace_text(preview.text);
         }
         self.preview_lint = None;
@@ -478,13 +507,12 @@ impl RenderState {
 
         match action {
             ShortcutAction::ApplyFirst => {
-                if let Some(actionable_lint) = self
-                    .last_lints
-                    .as_mut()
-                    .and_then(|lints| lints.get_mut(index))
-                    && let Some(suggestion) = actionable_lint.lint.suggestions.first().cloned()
+                if let Some(suggestion) = self
+                    .lints()
+                    .get(index)
+                    .and_then(|actionable_lint| actionable_lint.lint.suggestions.first().cloned())
                 {
-                    actionable_lint.apply_suggestion(suggestion);
+                    self.apply_lint_suggestion(index, suggestion);
                 }
             }
             ShortcutAction::Dismiss => {
@@ -605,14 +633,7 @@ impl RenderState {
                     self.shown_suggestion = Some(suggestion);
                 }
                 Some(LintCardAction::ApplySuggestion(suggestion)) => {
-                    if let Some(actionable_lint) = self
-                        .last_lints
-                        .as_mut()
-                        .and_then(|lints| lints.get_mut(index))
-                    {
-                        actionable_lint.apply_suggestion(suggestion);
-                    }
-
+                    self.apply_lint_suggestion(index, suggestion);
                     self.close_popup();
                 }
                 Some(LintCardAction::IgnoreLint) => {

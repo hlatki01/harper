@@ -173,6 +173,19 @@ export class Client {
 		return await invoke<boolean>('has_claude_api_key');
 	}
 
+	/** The accepted corrections Harper counted, and the writing samples it keeps by language. */
+	static async getLearned(): Promise<Learned> {
+		const [corrections, samples] = await invoke<
+			[Pick<Learned, 'words' | 'days'>, Learned['samples']]
+		>('get_learned');
+		return { ...corrections, samples };
+	}
+
+	/** Deletes the count of accepted corrections. */
+	static async forgetLearned(): Promise<void> {
+		await invoke('forget_learned');
+	}
+
 	/** Whether the Claude Code CLI is installed where Harper looks for it. */
 	static async hasClaudeCli(): Promise<boolean> {
 		return await invoke<boolean>('has_claude_cli');
@@ -390,6 +403,15 @@ function dialectToRustDialect(dialect: Dialect): RustDialect {
 			return 'American';
 	}
 }
+
+export type Learned = {
+	/** How many times each correction was accepted, keyed "wrong → right". */
+	words: Record<string, number>;
+	/** Corrections accepted per day, keyed by days since the Unix epoch (UTC). */
+	days: Record<string, number>;
+	/** The texts kept as examples of the user's voice, by language code. */
+	samples: Record<string, string[]>;
+};
 
 export type LlmConfig = {
 	enabled: boolean;

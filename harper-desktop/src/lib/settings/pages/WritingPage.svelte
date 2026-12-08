@@ -2,6 +2,7 @@
 import { Checkbox, CheckIcon, Input, Select, SettingRow } from 'components';
 import { onMount } from 'svelte';
 import { Client, type LlmConfig } from '$lib/client';
+import Learned from '../components/Learned.svelte';
 
 let llm: LlmConfig = {
 	enabled: false,
@@ -228,4 +229,6 @@ async function saveApiKey() {
             <p class="result-summary">{status}</p>
           {/if}
         </div>
+        <div class="divider"></div>
+        <Learned />
       </section>

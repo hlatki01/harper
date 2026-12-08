@@ -50,7 +50,7 @@ fn path() -> Option<PathBuf> {
 }
 
 /// The saved samples, by language.
-fn load() -> BTreeMap<String, Vec<String>> {
+pub fn load() -> BTreeMap<String, Vec<String>> {
     path()
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())

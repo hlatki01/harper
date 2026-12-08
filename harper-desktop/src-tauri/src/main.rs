@@ -48,6 +48,7 @@ mod debounce;
 mod desktop_updater;
 pub mod highlighter;
 pub mod highlighter_service;
+mod learned;
 pub mod lint_kind_color;
 mod os_broker;
 pub mod rect;
