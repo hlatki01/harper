@@ -269,6 +269,7 @@ impl WindowManagerApp {
             redraw |= self.render_state.clear_llm_fixes();
             self.llm_config_seen = config.clone();
         }
+        redraw |= self.render_state.set_llm_enabled(config.enabled);
         let next = self.render_state.next_llm_request();
         self.llm.request_when_settled(&config, next, Instant::now());
         drop(config);

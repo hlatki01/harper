@@ -90,6 +90,10 @@ pub struct RenderState {
     /// in the user's tone was asked for (instead of proofreading only).
     llm_fixes: HashMap<(String, Task), String>,
 
+    /// Whether an LLM proofreads the texts. Its answer is awaited before a whole-text correction
+    /// shows, so the card does not show Harper's correction first and the LLM's a moment later.
+    llm_enabled: bool,
+
     /// The text selected in the editor, which the LLM reviews as a whole.
     selection: Option<TextSelection>,
 
@@ -149,6 +153,7 @@ impl RenderState {
             preview_lint: None,
             dismissed_preview: None,
             llm_fixes: HashMap::new(),
+            llm_enabled: false,
             selection: None,
             rewrite_selection: None,
             rendered_selection_card: None,
@@ -268,6 +273,13 @@ impl RenderState {
         }
         self.llm_fixes.insert((source, task), fixed);
         self.preview_lint.is_some() || self.selection.is_some()
+    }
+
+    /// Says whether an LLM proofreads the texts. Returns whether a visible card may have changed.
+    pub fn set_llm_enabled(&mut self, enabled: bool) -> bool {
+        let changed = self.llm_enabled != enabled;
+        self.llm_enabled = enabled;
+        changed
     }
 
     /// Saves the editor's selection. Returns whether the selection card may have changed.
@@ -415,7 +427,8 @@ impl RenderState {
     /// The whole-text correction for the hovered lint's text, unless a popup is open or a
     /// selection has the user's attention.
     ///
-    /// Prefers the LLM's correction of exactly this text; otherwise applies every Harper suggestion.
+    /// Prefers the LLM's correction of exactly this text. Harper's suggestions, all applied, are
+    /// for a text the LLM left as it was, could not correct, or does not read at all.
     pub fn fix_all_preview(&self) -> Option<FixAllPreview> {
         if self.highlighted_lint.is_some() || self.selection.is_some() {
             return None;
@@ -430,16 +443,16 @@ impl RenderState {
         if self.dismissed_preview.as_ref() == Some(source) {
             return None;
         }
-        if let Some(text) = self
-            .llm_fixes
-            .get(&(source.clone(), Task::Proofread))
-            .filter(|text| *text != source)
-        {
-            return Some(FixAllPreview {
-                lint,
-                text: text.clone(),
-                from_llm: true,
-            });
+        match self.llm_fixes.get(&(source.clone(), Task::Proofread)) {
+            Some(text) if text != source => {
+                return Some(FixAllPreview {
+                    lint,
+                    text: text.clone(),
+                    from_llm: true,
+                });
+            }
+            None if self.llm_enabled => return None,
+            _ => {}
         }
 
         Some(FixAllPreview {
@@ -460,7 +473,16 @@ impl RenderState {
             .and_then(|lints| lints.get_mut(preview.lint))
         {
             crate::learned::record(&actionable_lint.source_text, &preview.text);
-            actionable_lint.replace_text(preview.text);
+            actionable_lint.replace_text(preview.text.clone());
+        }
+        if preview.from_llm {
+            // The LLM already read this text: what Harper still underlines in it does not open
+            // a second card, and the LLM is not asked again.
+            self.llm_fixes.insert(
+                (preview.text.clone(), Task::Proofread),
+                preview.text.clone(),
+            );
+            self.dismissed_preview = Some(preview.text);
         }
         self.preview_lint = None;
         true
@@ -1359,6 +1381,32 @@ mod tests {
         let preview = state.fix_all_preview().unwrap();
         assert_eq!(preview.text, "The cat sat on the mat.");
         assert!(preview.from_llm);
+        assert_eq!(state.next_llm_request(), None);
+    }
+
+    #[test]
+    fn with_an_llm_the_preview_waits_for_its_answer_and_one_tab_is_enough() {
+        let text = "teh cat sat on teh mat";
+        let mut state = state(two_replaceable_lints(Rc::default()));
+        state.set_preview_lint(Some(0));
+        assert!(state.set_llm_enabled(true));
+        assert_eq!(state.fix_all_preview(), None);
+
+        // The LLM changed nothing (or failed): Harper's suggestions show.
+        state.set_llm_fix(text.to_owned(), Task::Proofread, text.to_owned());
+        assert!(!state.fix_all_preview().unwrap().from_llm);
+
+        state.set_llm_fix(text.to_owned(), Task::Proofread, "teh cat sat.".to_owned());
+        assert!(state.fix_all_preview().unwrap().from_llm);
+        assert!(state.apply_fix_all_preview());
+
+        // The accepted text still has a lint ("teh"), and gets no second card or request.
+        let mut accepted = two_replaceable_lints(Rc::default());
+        accepted.truncate(1);
+        accepted[0].source_text = "teh cat sat.".to_owned();
+        state.set_lints(accepted);
+        state.set_preview_lint(Some(0));
+        assert_eq!(state.fix_all_preview(), None);
         assert_eq!(state.next_llm_request(), None);
     }
 
