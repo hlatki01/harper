@@ -539,7 +539,8 @@ pub fn accept_llm_fix(source: &str, raw: &str, rewrite: bool) -> Option<String> 
     } else {
         source_len * 3 / 10
     };
-    if source_len.abs_diff(body_len) > allowed_drift.max(10) {
+    // The floor lets a short text grow by a written-out "qq".
+    if source_len.abs_diff(body_len) > allowed_drift.max(15) {
         return None;
     }
 
@@ -586,8 +587,33 @@ pub fn accept_llm_fix(source: &str, raw: &str, rewrite: bool) -> Option<String> 
     // Put back the whitespace around the text that trimming removed.
     let leading = &source[..source.len() - source.trim_start().len()];
     let trailing = &source[source.trim_end().len()..];
+    let body = if rewrite {
+        body.to_owned()
+    } else {
+        capitalized_start(body)
+    };
     let fixed = format!("{leading}{body}{trailing}");
     (fixed != source).then_some(fixed)
+}
+
+/// `text` with a capital first letter, when it starts with a plain lowercase word.
+///
+/// The model is asked for this and sometimes skips the first word of a text. A first word that
+/// is not all lowercase letters ("iPhone", "x-api-key", a URL, a @mention, `code`) stays as it is.
+// shortcut: a command that is a plain word ("npm install") is capitalized too, skip the words
+// of the user's dictionary when that gets in the way.
+fn capitalized_start(text: &str) -> String {
+    let word = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches([',', '.', '!', '?', ':', ';']);
+    let plain = !word.is_empty() && word.chars().all(|c| c.is_lowercase() || c == '\'');
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if plain => first.to_uppercase().chain(chars).collect(),
+        _ => text.to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -615,6 +641,39 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_starts_with_a_capital_unless_its_first_word_is_not_plain() {
+        let fix = |source, answer| accept_llm_fix(source, answer, false);
+        assert_eq!(
+            fix(
+                "hey, qq about it. where is it?",
+                "hey, quick question about it. Where is it?"
+            )
+            .as_deref(),
+            Some("Hey, quick question about it. Where is it?")
+        );
+        // Nothing else was wrong: the capital alone is the correction.
+        assert_eq!(
+            fix("é isso, valeu", "é isso, valeu").as_deref(),
+            Some("É isso, valeu")
+        );
+        for kept in [
+            "iPhone is broken",
+            "x-api-key is missing",
+            "https://a.dev fails",
+            "@ana can you look?",
+            "- a list item",
+            "`npm i` fails",
+        ] {
+            assert_eq!(fix(kept, kept), None);
+        }
+        // A rewrite keeps the voice it was asked for.
+        assert_eq!(
+            accept_llm_fix("hey there", "hey you", true).as_deref(),
+            Some("hey you")
+        );
+    }
+
+    #[test]
     fn unchanged_or_empty_answers_are_not_fixes() {
         assert_eq!(
             accept_llm_fix("All good here.", "All good here.", false),
@@ -624,7 +683,7 @@ mod tests {
         // The model marked its correction; the text had no such marks.
         assert_eq!(
             accept_llm_fix("ustedes puede revisar", "ustedes *pueden* revisar", false).as_deref(),
-            Some("ustedes pueden revisar")
+            Some("Ustedes pueden revisar")
         );
         // Every word changes, but only by its accents.
         assert_eq!(
