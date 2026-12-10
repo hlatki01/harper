@@ -1,6 +1,6 @@
 {
 	"productName": "Harper Fork",
-	"version": "3.3.0-fork.9",
+	"version": "3.3.0-fork.10",
 	"identifier": "dev.hlatki01.harper-fork",
 	"bundle": {
 		"createUpdaterArtifacts": false,

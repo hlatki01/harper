@@ -373,10 +373,10 @@ pub fn run_highlighter(has_parent: bool) {
             &mut speller,
             &mut organized_lints,
         );
-        // Without Harper's spell check, the only lints under its name are the ones just added.
-        if !lint_linter.borrow().config.is_rule_enabled("SpellCheck") {
-            organized_lints.remove("SpellCheck");
-        }
+        // The other languages follow the Languages setting alone, so their spelling lints stay
+        // when Harper's own (English) spell check is off.
+        // shortcut: "disable rule" on one of them turns off English spelling only, give them a
+        // rule of their own if that confuses.
         let mentions = mention_spans(text);
 
         for lints in organized_lints.values_mut() {
