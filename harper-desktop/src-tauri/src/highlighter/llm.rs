@@ -218,9 +218,6 @@ impl LlmFixer {
             self.candidate = None;
             return;
         };
-        if self.in_flight {
-            return;
-        }
         if text.chars().count() > MAX_TEXT_CHARS {
             self.skipped.push((text.to_owned(), task, None));
             return;
@@ -228,7 +225,9 @@ impl LlmFixer {
 
         match &self.candidate {
             Some((candidate, since)) if candidate == text => {
-                if (task != Task::Proofread || now.duration_since(*since) >= SETTLE)
+                // The text settles while an earlier request is still out.
+                if !self.in_flight
+                    && (task != Task::Proofread || now.duration_since(*since) >= SETTLE)
                     && self
                         .requests
                         .send((config.clone(), text.to_owned(), task))

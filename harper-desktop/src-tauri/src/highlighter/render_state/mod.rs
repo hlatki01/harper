@@ -94,6 +94,10 @@ pub struct RenderState {
     /// shows, so the card does not show Harper's correction first and the LLM's a moment later.
     llm_enabled: bool,
 
+    /// The text Tab was pressed on while its card was still waiting for the LLM: the answer is
+    /// put in place when it arrives.
+    accept_when_answered: Option<String>,
+
     /// The text selected in the editor, which the LLM reviews as a whole.
     selection: Option<TextSelection>,
 
@@ -154,6 +158,7 @@ impl RenderState {
             dismissed_preview: None,
             llm_fixes: HashMap::new(),
             llm_enabled: false,
+            accept_when_answered: None,
             selection: None,
             rewrite_selection: None,
             rendered_selection_card: None,
@@ -263,6 +268,11 @@ impl RenderState {
     pub fn set_preview_lint(&mut self, lint: Option<usize>) -> bool {
         let changed = self.preview_lint != lint;
         self.preview_lint = lint;
+        // A held Tab is for the text it was pressed on, while its card is still up.
+        let held = self.accept_when_answered.as_deref();
+        if held != self.awaited_preview().map(|(_, text)| text) {
+            self.accept_when_answered = None;
+        }
         changed
     }
 
@@ -271,8 +281,13 @@ impl RenderState {
         if self.llm_fixes.len() >= MAX_LLM_FIXES {
             self.llm_fixes.clear();
         }
+        let held = task == Task::Proofread && self.accept_when_answered.as_ref() == Some(&source);
         self.llm_fixes.insert((source, task), fixed);
-        self.preview_lint.is_some() || self.selection.is_some()
+        if held {
+            self.accept_when_answered = None;
+            self.apply_fix_all_preview();
+        }
+        held || self.preview_lint.is_some() || self.selection.is_some()
     }
 
     /// Says whether an LLM proofreads the texts. Returns whether a visible card may have changed.
@@ -382,9 +397,10 @@ impl RenderState {
         actionable_lint.apply_suggestion(suggestion);
     }
 
-    /// Whether Tab has a text to put in place.
+    /// Whether Tab has a text to put in place, now or once the LLM answers.
     pub fn can_accept_preview(&self) -> bool {
         self.fix_all_preview().is_some()
+            || self.awaited_preview().is_some()
             || matches!(
                 self.selection_review(),
                 Some(SelectionReview::Suggestion(_))
@@ -393,7 +409,9 @@ impl RenderState {
 
     /// Whether Esc has a card to close.
     pub fn can_cancel_preview(&self) -> bool {
-        self.fix_all_preview().is_some() || self.selection_review().is_some()
+        self.fix_all_preview().is_some()
+            || self.awaited_preview().is_some()
+            || self.selection_review().is_some()
     }
 
     /// Forgets every LLM correction. Returns whether there were any.
@@ -424,25 +442,37 @@ impl RenderState {
             .map(|text| (text, Task::Proofread))
     }
 
-    /// The whole-text correction for the hovered lint's text, unless a popup is open or a
-    /// selection has the user's attention.
-    ///
-    /// Prefers the LLM's correction of exactly this text. Harper's suggestions, all applied, are
-    /// for a text the LLM left as it was, could not correct, or does not read at all.
-    pub fn fix_all_preview(&self) -> Option<FixAllPreview> {
+    /// The lint whose text gets the whole-text card, and that text: none while a popup is open,
+    /// a selection has the user's attention, or the card of this text was closed.
+    fn previewed_text(&self) -> Option<(usize, &String)> {
         if self.highlighted_lint.is_some() || self.selection.is_some() {
             return None;
         }
         let lint = self.preview_lint?;
         let actionable_lint = self.lints().get(lint)?;
-        if !actionable_lint.can_replace_text() {
-            return None;
-        }
-
         let source = &actionable_lint.source_text;
-        if self.dismissed_preview.as_ref() == Some(source) {
-            return None;
-        }
+        (actionable_lint.can_replace_text() && self.dismissed_preview.as_ref() != Some(source))
+            .then_some((lint, source))
+    }
+
+    /// The lint and text of a whole-text card that is still waiting for the LLM's answer.
+    ///
+    /// The card is up and takes Tab from the moment typing pauses, so a Tab pressed before the
+    /// answer does not go to the editor (where it would move the focus or type a tab).
+    fn awaited_preview(&self) -> Option<(usize, &str)> {
+        let (lint, source) = self.previewed_text()?;
+        let answered = self
+            .llm_fixes
+            .contains_key(&(source.clone(), Task::Proofread));
+        (self.llm_enabled && !answered).then_some((lint, source.as_str()))
+    }
+
+    /// The whole-text correction for the hovered lint's text.
+    ///
+    /// Prefers the LLM's correction of exactly this text. Harper's suggestions, all applied, are
+    /// for a text the LLM left as it was, could not correct, or does not read at all.
+    pub fn fix_all_preview(&self) -> Option<FixAllPreview> {
+        let (lint, source) = self.previewed_text()?;
         match self.llm_fixes.get(&(source.clone(), Task::Proofread)) {
             Some(text) if text != source => {
                 return Some(FixAllPreview {
@@ -500,15 +530,24 @@ impl RenderState {
     pub fn run_shortcut(&mut self, action: ShortcutAction, caret_utf16: Option<usize>) -> bool {
         match action {
             ShortcutAction::ApplyAll => {
-                return self.apply_selection_review() || self.apply_fix_all_preview();
+                if self.apply_selection_review() || self.apply_fix_all_preview() {
+                    return true;
+                }
+                // Tab came before the LLM's answer: hold it until the answer arrives.
+                self.accept_when_answered = self.awaited_preview().map(|(_, text)| text.to_owned());
+                return self.accept_when_answered.is_some();
             }
             ShortcutAction::CancelAll => {
                 let shown = if self.selection_review().is_some() {
                     self.selection.as_ref().map(|s| s.text.clone())
                 } else {
-                    self.fix_all_preview()
-                        .map(|preview| self.lints()[preview.lint].source_text.clone())
+                    self.previewed_text()
+                        .map(|(_, text)| text.clone())
+                        .filter(|_| {
+                            self.fix_all_preview().is_some() || self.awaited_preview().is_some()
+                        })
                 };
+                self.accept_when_answered = None;
                 let Some(text) = shown else {
                     return false;
                 };
@@ -727,6 +766,25 @@ impl RenderState {
                 ui,
                 &to_window_space(&actionable_lint.rect, window_rect),
                 &preview.text,
+                hint,
+                None,
+            );
+        } else if let Some((lint, _)) = self.awaited_preview()
+            && let Some(actionable_lint) = self.lints().get(lint)
+            && popup_window(screen_rects, &actionable_lint.rect) == Some(window)
+        {
+            let (text, hint) = if self.accept_when_answered.is_some() {
+                ("Correcting…", "Esc to cancel · LLM")
+            } else {
+                (
+                    "Checking this text…",
+                    "Tab to accept when ready · Esc to cancel · LLM",
+                )
+            };
+            render_fix_all_card(
+                ui,
+                &to_window_space(&actionable_lint.rect, window_rect),
+                text,
                 hint,
                 None,
             );
@@ -1408,6 +1466,41 @@ mod tests {
         state.set_preview_lint(Some(0));
         assert_eq!(state.fix_all_preview(), None);
         assert_eq!(state.next_llm_request(), None);
+    }
+
+    #[test]
+    fn tab_before_the_llm_answers_is_held_until_esc_or_more_typing() {
+        let text = "teh cat sat on teh mat";
+        for given_up in [
+            None,
+            Some(ShortcutAction::CancelAll),
+            Some(ShortcutAction::Dismiss),
+        ] {
+            let replaced = Rc::new(RefCell::new(None));
+            let mut state = state(two_replaceable_lints(replaced.clone()));
+            state.set_llm_enabled(true);
+            state.set_preview_lint(Some(0));
+            // The card is up, without a text yet, and takes Tab and Esc.
+            assert_eq!(state.fix_all_preview(), None);
+            assert!(state.can_accept_preview() && state.can_cancel_preview());
+            assert!(state.run_shortcut(ShortcutAction::ApplyAll, None));
+            assert_eq!(*replaced.borrow(), None);
+
+            match given_up {
+                Some(ShortcutAction::CancelAll) => {
+                    assert!(state.run_shortcut(ShortcutAction::CancelAll, None));
+                }
+                // Typing on hides the card.
+                Some(_) => {
+                    state.set_preview_lint(None);
+                    state.set_preview_lint(Some(0));
+                }
+                None => {}
+            }
+            state.set_llm_fix(text.to_owned(), Task::Proofread, "The cat sat.".to_owned());
+            let expected = given_up.is_none().then_some("The cat sat.");
+            assert_eq!(replaced.borrow().as_deref(), expected);
+        }
     }
 
     fn selection(text: &str, replaced: Rc<RefCell<Option<String>>>) -> Option<TextSelection> {

@@ -5,7 +5,8 @@
 #   ./live-test.sh "hey, qq about fintech. where is the key?" WAIT TAB
 #   ./live-test.sh "hey, qq about fintech." WAIT TAB " where is the key?" WAIT TAB WAIT
 #
-# Each argument is a text to type, WAIT (8 s, then print the text) or TAB. The app that runs this
+# Each argument is a text to type, WAIT (8 s, then print the text), a number of seconds to wait,
+# or TAB. The app that runs this
 # needs Accessibility (System Settings > Privacy & Security). Keep the test window in front.
 set -u
 before=$(pgrep -x TextEdit | sort)
@@ -47,6 +48,7 @@ for step in "$@"; do
 		sleep 8
 		echo "now:       [$(read_text)]"
 		;;
+	[0-9]*) sleep "$step" ;;
 	*)
 		front
 		# shortcut: the text goes into AppleScript as is, so it cannot hold a double quote or backslash.
