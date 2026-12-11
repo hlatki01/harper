@@ -191,6 +191,16 @@ export class Client {
 		return await invoke<boolean>('has_claude_cli');
 	}
 
+	/** Whether a Claude Code token is saved. The token itself is never sent to this window. */
+	static async hasClaudeCliToken(): Promise<boolean> {
+		return await invoke<boolean>('has_claude_cli_token');
+	}
+
+	/** Saves the "claude setup-token" token once the CLI answers with it. */
+	static async setClaudeCliToken(token: string): Promise<void> {
+		await invoke('set_claude_cli_token', { token });
+	}
+
 	/** Saves the Claude API key once the API accepts it. An empty key forgets the saved one. */
 	static async setClaudeApiKey(key: string): Promise<void> {
 		await invoke('set_claude_api_key', { key });

@@ -34,6 +34,8 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         get_learned,
         forget_learned,
         set_claude_api_key,
+        has_claude_cli_token,
+        set_claude_cli_token,
         get_languages,
         set_languages,
         get_available_languages,
@@ -227,6 +229,23 @@ async fn forget_learned() {
 #[tauri::command]
 async fn has_claude_cli() -> bool {
     crate::highlighter::claude_cli().is_some()
+}
+
+/// Whether a Claude Code token is saved. The token itself never reaches the settings window.
+#[tauri::command]
+async fn has_claude_cli_token() -> bool {
+    crate::secret::claude_cli_token().is_some()
+}
+
+/// Saves the Claude Code token once the CLI answers with it; an empty token forgets the saved
+/// one, and the CLI goes back to its own login.
+#[tauri::command]
+async fn set_claude_cli_token(token: String) -> Result<(), String> {
+    let token = token.trim();
+    if !token.is_empty() {
+        crate::highlighter::check_claude_cli_token(token).await?;
+    }
+    crate::secret::set_claude_cli_token(token)
 }
 
 /// Saves the Claude API key once the API accepts it; an empty key forgets the saved one.

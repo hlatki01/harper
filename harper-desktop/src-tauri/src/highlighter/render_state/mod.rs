@@ -94,6 +94,13 @@ pub struct RenderState {
     /// shows, so the card does not show Harper's correction first and the LLM's a moment later.
     llm_enabled: bool,
 
+    /// Why the LLM's latest request failed (not logged in, no network), shown on the card so a
+    /// correction by rules alone is not mistaken for the LLM's.
+    llm_error: Option<String>,
+
+    /// A whole-text correction was put in place and the window manager has not heard of it yet.
+    accepted: bool,
+
     /// The text Tab was pressed on while its card was still waiting for the LLM: the answer is
     /// put in place when it arrives.
     accept_when_answered: Option<String>,
@@ -158,6 +165,8 @@ impl RenderState {
             dismissed_preview: None,
             llm_fixes: HashMap::new(),
             llm_enabled: false,
+            llm_error: None,
+            accepted: false,
             accept_when_answered: None,
             selection: None,
             rewrite_selection: None,
@@ -288,6 +297,14 @@ impl RenderState {
             self.apply_fix_all_preview();
         }
         held || self.preview_lint.is_some() || self.selection.is_some()
+    }
+
+    /// Says why the LLM's latest request failed, or that it worked. Returns whether a visible
+    /// card may have changed.
+    pub fn set_llm_error(&mut self, error: Option<String>) -> bool {
+        let changed = self.llm_error != error;
+        self.llm_error = error;
+        changed
     }
 
     /// Says whether an LLM proofreads the texts. Returns whether a visible card may have changed.
@@ -515,7 +532,13 @@ impl RenderState {
             self.dismissed_preview = Some(preview.text);
         }
         self.preview_lint = None;
+        self.accepted = true;
         true
+    }
+
+    /// Whether a whole-text correction was put in place since the last call.
+    pub fn take_accepted(&mut self) -> bool {
+        std::mem::take(&mut self.accepted)
     }
 
     /// Whether any lint is on screen, i.e. whether a keyboard shortcut has something to act on.
@@ -757,16 +780,18 @@ impl RenderState {
             && let Some(actionable_lint) = self.lints().get(preview.lint)
             && popup_window(screen_rects, &actionable_lint.rect) == Some(window)
         {
-            let hint = if preview.from_llm {
-                "Tab to accept · Esc to cancel · LLM"
-            } else {
-                "Tab to accept · Esc to cancel · Harper rules"
+            let hint = match (&self.llm_error, preview.from_llm) {
+                (_, true) => "Tab to accept · Esc to cancel · LLM".to_owned(),
+                (Some(error), false) => {
+                    format!("Tab to accept · Esc to cancel · Harper rules. The LLM failed: {error}")
+                }
+                (None, false) => "Tab to accept · Esc to cancel · Harper rules".to_owned(),
             };
             render_fix_all_card(
                 ui,
                 &to_window_space(&actionable_lint.rect, window_rect),
                 &preview.text,
-                hint,
+                &hint,
                 None,
             );
         } else if let Some((lint, _)) = self.awaited_preview()
@@ -1456,7 +1481,9 @@ mod tests {
 
         state.set_llm_fix(text.to_owned(), Task::Proofread, "teh cat sat.".to_owned());
         assert!(state.fix_all_preview().unwrap().from_llm);
+        assert!(!state.take_accepted());
         assert!(state.apply_fix_all_preview());
+        assert!(state.take_accepted() && !state.take_accepted());
 
         // The accepted text still has a lint ("teh"), and gets no second card or request.
         let mut accepted = two_replaceable_lints(Rc::default());

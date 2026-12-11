@@ -256,10 +256,13 @@ impl WindowManagerApp {
     /// Collects finished LLM corrections and asks for the next text once it has settled.
     fn update_llm_fixes(&mut self) {
         let mut redraw = false;
-        for (source, rewrite, fixed) in self.llm.poll() {
+        for (source, rewrite, answer) in self.llm.poll() {
+            redraw |= self
+                .render_state
+                .set_llm_error(answer.as_ref().err().cloned());
             // An unusable answer is stored as "no change", so the same text is not asked again
             // and the preview keeps Harper's rule-based correction.
-            let fixed = fixed.unwrap_or_else(|| source.clone());
+            let fixed = answer.ok().flatten().unwrap_or_else(|| source.clone());
             redraw |= self.render_state.set_llm_fix(source, rewrite, fixed);
         }
 
@@ -357,6 +360,11 @@ impl WindowManagerApp {
         if self.last_cursor_pos != Some(cursor_pos) {
             self.last_cursor_pos = Some(cursor_pos);
             self.shortcuts.typing.set(false);
+        }
+        // One Tab per stretch of typing: after a correction is accepted, what is still underlined
+        // (or an editor that reads back a slightly different text) opens no card until a key.
+        if self.render_state.take_accepted() {
+            self.shortcuts.last_key.set(None);
         }
         // Once typing pauses, the preview opens by itself on the last lint.
         let paused = self

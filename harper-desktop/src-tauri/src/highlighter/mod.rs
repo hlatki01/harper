@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 pub use error::Error;
-pub use llm::{check_claude_api_key, claude_cli};
+pub use llm::{check_claude_api_key, check_claude_cli_token, claude_cli};
 use window_manager::{WindowManager, WindowManagerCallbacks};
 
 use harper_core::{Document, linting::Lint};

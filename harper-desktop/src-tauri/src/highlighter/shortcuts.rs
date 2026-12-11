@@ -76,6 +76,14 @@ pub fn with_shortcuts<R>(
                 None => false,
             };
             if !armed {
+                // Diagnostic for "Tab went to the app": under a second since the last key means
+                // the card was not up yet, more means there was nothing for Tab to accept.
+                if action == Some(ShortcutAction::ApplyAll) && state.armed.get() {
+                    let since_key = state.last_key.get().map(|at| at.elapsed());
+                    eprintln!(
+                        "Tab left to the app with lints on screen, {since_key:?} after the last key"
+                    );
+                }
                 state.typing.set(true);
                 state.last_key.set(Some(Instant::now()));
                 return CallbackResult::Keep;

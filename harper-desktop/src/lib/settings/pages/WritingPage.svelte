@@ -22,6 +22,9 @@ let instructions = '';
 let apiKey = '';
 let hasApiKey = false;
 let hasCli = true;
+let cliToken = '';
+let hasCliToken = false;
+let tokenStatus = '';
 let keyStatus = '';
 let isLoading = true;
 let status = '';
@@ -33,6 +36,7 @@ onMount(async () => {
 		url = llm.url;
 		hasApiKey = await Client.hasClaudeApiKey();
 		hasCli = await Client.hasClaudeCli();
+		hasCliToken = await Client.hasClaudeCliToken();
 		instructions = llm.instructions;
 	} catch (error) {
 		status = `Unable to load the writing settings: ${error}`;
@@ -66,6 +70,20 @@ async function saveApiKey() {
 		keyStatus = `${error}`;
 	}
 	hasApiKey = await Client.hasClaudeApiKey();
+}
+
+async function saveCliToken() {
+	// An emptied field keeps the saved token, like the API key.
+	if (!cliToken.trim()) return;
+	tokenStatus = 'Checking the token...';
+	try {
+		await Client.setClaudeCliToken(cliToken);
+		tokenStatus = 'Token accepted and saved in the Keychain.';
+		cliToken = '';
+	} catch (error) {
+		tokenStatus = `${error}`;
+	}
+	hasCliToken = await Client.hasClaudeCliToken();
 }
 </script>
 
@@ -141,6 +159,26 @@ async function saveApiKey() {
               {hasCli
                 ? 'Uses the Claude Code installed on this Mac and its login. No API key is needed.'
                 : 'Claude Code was not found on this Mac. Install it and log in with "claude" in a terminal.'}
+            </p>
+            <div class="inline-row">
+              <label for="llm-cli-token">Token:</label>
+              <Input
+                unstyled
+                id="llm-cli-token"
+                class="select"
+                type="password"
+                autocomplete="off"
+                placeholder={hasCliToken ? 'Saved. Paste a new token to replace it' : 'Optional: paste a "claude setup-token" token'}
+                disabled={isLoading || !hasCli}
+                bind:value={cliToken}
+                on:change={saveCliToken}
+              />
+            </div>
+            <p class="result-summary">
+              {tokenStatus ||
+                (hasCliToken
+                  ? 'A one-year token is saved in the macOS Keychain and used in place of the login.'
+                  : 'The login can expire. Run "claude setup-token" in a terminal and paste its one-year token here to avoid that.')}
             </p>
             {:else}
             <div class="inline-row">
