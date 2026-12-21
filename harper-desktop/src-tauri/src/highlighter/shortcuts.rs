@@ -46,18 +46,35 @@ pub fn with_shortcuts<R>(
     wake: impl Fn() + 'static,
     run: impl FnOnce() -> R,
 ) -> R {
+    use core_foundation::base::TCFType;
+    use core_foundation::mach_port::CFMachPortRef;
+    use core_foundation::runloop::{CFRunLoop, kCFRunLoopCommonModes};
     use core_graphics::event::{
-        CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement, CGEventType,
-        CallbackResult, EventField,
+        CGEvent, CGEventTap, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+        CGEventType, CallbackResult, EventField,
     };
 
-    let mut run = Some(run);
-    let result = CGEventTap::with_enabled(
-        CGEventTapLocation::Session,
-        CGEventTapPlacement::HeadInsertEventTap,
-        CGEventTapOptions::Default,
-        vec![CGEventType::KeyDown],
-        move |_proxy, _type, event| {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    }
+
+    let port: Rc<Cell<CFMachPortRef>> = Rc::new(Cell::new(std::ptr::null_mut()));
+    let callback = {
+        let port = port.clone();
+        move |_proxy, event_type, event: &CGEvent| {
+            // macOS turns the tap off when this thread was too slow to answer a key (a slow app
+            // being read, the Mac waking up) and never turns it on again; without this, every
+            // Tab after that goes to the app.
+            if matches!(
+                event_type,
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+            ) {
+                eprintln!("Keyboard shortcut tap was turned off ({event_type:?}); turning it on.");
+                // SAFETY: `port` is the live tap's port, set before the run loop first runs.
+                unsafe { CGEventTapEnable(port.get(), true) };
+                return CallbackResult::Keep;
+            }
             let keycode = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
             let autorepeat =
                 event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
@@ -94,17 +111,32 @@ pub fn with_shortcuts<R>(
             state.pending.set(action);
             wake();
             CallbackResult::Drop
-        },
-        || (run.take().unwrap())(),
-    );
-
-    match result {
-        Ok(result) => result,
-        Err(()) => {
-            eprintln!("Unable to install keyboard shortcut tap; shortcuts are disabled.");
-            (run.take().unwrap())()
         }
-    }
+    };
+
+    // SAFETY: as in `CGEventTap::with_enabled`, the tap is installed only on this thread's run
+    // loop and dropped before this function returns, so the callback never outlives its state.
+    let tap = unsafe {
+        CGEventTap::new_unchecked(
+            CGEventTapLocation::Session,
+            CGEventTapPlacement::HeadInsertEventTap,
+            CGEventTapOptions::Default,
+            vec![CGEventType::KeyDown],
+            callback,
+        )
+    };
+    let Ok(tap) = tap else {
+        eprintln!("Unable to install keyboard shortcut tap; shortcuts are disabled.");
+        return run();
+    };
+    port.set(tap.mach_port().as_concrete_TypeRef());
+    let source = tap
+        .mach_port()
+        .create_runloop_source(0)
+        .expect("Runloop source creation failed");
+    CFRunLoop::get_current().add_source(&source, unsafe { kCFRunLoopCommonModes });
+    tap.enable();
+    run()
 }
 
 #[cfg(not(target_os = "macos"))]
